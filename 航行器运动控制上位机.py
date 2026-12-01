@@ -5,6 +5,7 @@
 运行程序：python 航行器运动控制上位机.py
 指定模型：python 航行器运动控制上位机.py --stl "D:\\模型\\小海龙.stl"
 使用方法：点击或按 W/S、A/D、Q/E、R/F 锁定动作，再按一次或按空格停机。
+          A/D 通过转向、推进、回正完成横移。琥珀色箭头显示各推进器的仿真受力。
           调节速度条后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
 场景坐标：+X 指向船头，+Y 指向左舷，+Z 向上。正俯仰抬头，正偏航右偏，正横滚右舷下沉。
 """
@@ -100,14 +101,20 @@ ROTORS = (
 COMMANDS = {
     'FWD':    ('前进', 'W', (1., 1.),     (1, 0, 0),  -6.,  0.,   0.),
     'BWD':    ('后退', 'S', (-.7, -.7),  (-1, 0, 0),   6.,  0.,   0.),
-    'LEFT':   ('左移', 'A', (-.35, .95), (0, 1, 0),    0., -9.,   0.),
-    'RIGHT':  ('右移', 'D', (.95, -.35), (0, -1, 0),   0.,  9.,   0.),
+    'LEFT':   ('左移', 'A', (0., 0.),    (0, 1, 0),    0.,  0.,   0.),
+    'RIGHT':  ('右移', 'D', (0., 0.),    (0, -1, 0),   0.,  0.,   0.),
     'TURN_L': ('左转', 'Q', (-.7, .7),   (0, 0, 0),    0.,  0., -35.),
     'TURN_R': ('右转', 'E', (.7, -.7),   (0, 0, 0),    0.,  0.,  35.),
-    'UP':     ('上浮', 'R', (.55, .55),  (0, 0, 1),    0.,  0.,   0.),
-    'DOWN':   ('下潜', 'F', (-.55, -.55),(0, 0, -1),   0.,  0.,   0.),
+    'UP':     ('上浮', 'R', (0., 0.),    (0, 0, 1),    0.,  0.,   0.),
+    'DOWN':   ('下潜', 'F', (0., 0.),    (0, 0, -1),   0.,  0.,   0.),
     'STOP':   ('停止', '空格', (0., 0.), (0, 0, 0),    0.,  0.,   0.),
 }
+LATERAL_COMMANDS = ('LEFT', 'RIGHT')
+ROTOR_SIDES = np.array([rotor[3] for rotor in ROTORS])
+HEAVE_RATIOS = .55 * np.sign([rotor[1][2] for rotor in ROTORS])
+RPM_LIMIT = 1500.
+OFFSET_LIMIT = .06
+THRUST_COLOR = '#ffc46b'
 
 
 # ─── STL 解析 ────────────────────────────────────────────────────────
@@ -222,12 +229,16 @@ def make_rotor(radius):
 class Motion:
     def __init__(self):
         self.code, self.speed = 'STOP', 60
-        self.rpm = np.zeros(2)
+        self.previous_code = self.code
+        self.rpm = np.zeros(len(ROTORS))
         self.position = np.zeros(3)
         self.flow = np.zeros(3)
         self.pitch = self.yaw = self.roll = self.yaw_rate = 0.
         self.external_attitude = np.zeros(3)
         self.angles = np.array([16., 41., 36., 60., 22., 52.])
+        self.transfer_phase = ''
+        self.transfer_goal = np.zeros(3)
+        self.transfer_departure = self.transfer_course = 0.
 
     @property
     def attitude(self):
@@ -236,27 +247,81 @@ class Motion:
 
     @property
     def effective_speed(self):
-        # 以当前舷侧最高绝对转速占额定值的比例，直观表示演示响应速度。
-        return round(float(np.max(np.abs(self.rpm))) / 15.)
+        # 以当前单桨最高绝对转速占额定值的比例表示演示响应速度。
+        return round(100. * float(np.max(np.abs(self.rpm))) / RPM_LIMIT)
+
+    def begin_transfer(self, side, fraction):
+        self.transfer_departure = self.yaw
+        self.yaw_rate = 0.
+        direction = rotation((0, 0, 1), -self.attitude[1]) @ side
+        height = self.position[2]
+        reach = math.sqrt(max(0., OFFSET_LIMIT ** 2 - height ** 2))
+        self.transfer_goal = direction * min(OFFSET_LIMIT * fraction, reach)
+        self.transfer_goal[2] = height
+        vector = self.transfer_goal - self.position
+        if np.linalg.norm(vector) < 1e-5:
+            self.transfer_phase = '到位'
+            return
+        self.transfer_course = -math.degrees(math.atan2(vector[1], vector[0])) - self.external_attitude[1]
+        self.transfer_phase = '转向'
+
+    def advance_transfer(self, dt, fraction):
+        # 轴线的 Y 分量全为零。用差速转到航向、沿现有推力移动，再恢复进入动作时的航向。
+        ratios = np.zeros(len(ROTORS))
+        direction = np.zeros(3)
+        phase = self.transfer_phase
+        if phase in ('转向', '回正'):
+            target = self.transfer_course if phase == '转向' else self.transfer_departure
+            delta = (target - self.yaw + 180.) % 360. - 180.
+            step = (45. + 100. * fraction) * dt
+            if abs(delta) <= step:
+                self.yaw += delta
+                self.transfer_phase = '推进' if phase == '转向' else '到位'
+            else:
+                self.yaw += math.copysign(step, delta)
+                ratios = np.array((.7, -.7))[ROTOR_SIDES] * math.copysign(1., delta)
+        elif phase == '推进':
+            vector = self.transfer_goal - self.position
+            distance = float(np.linalg.norm(vector))
+            step = (.016 + .070 * fraction) * dt
+            if distance <= step:
+                self.position[:] = self.transfer_goal
+                self.transfer_phase = '回正'
+            else:
+                direction = vector / distance
+                self.position += direction * step
+                ratios.fill(1.)
+        return ratios, direction
 
     def advance(self, dt):
         _, _, thrust, direction, pitch, roll, yaw_rate = COMMANDS[self.code]
         fraction = self.speed / 100.
+        lateral = self.code in LATERAL_COMMANDS
+        if self.code != self.previous_code:
+            self.previous_code = self.code
+            self.transfer_phase = ''
+            if lateral:
+                self.begin_transfer(direction, fraction)
         tau = .50 if self.code == 'STOP' else .35
         blend = -math.expm1(-dt / tau)
-        self.rpm += (np.array(thrust) * (1500. * fraction) - self.rpm) * blend
         self.pitch += (pitch * fraction - self.pitch) * blend
         self.roll += (roll * fraction - self.roll) * blend
-        self.yaw_rate += (yaw_rate * fraction - self.yaw_rate) * blend
-        self.yaw = (self.yaw + self.yaw_rate * dt + 180.) % 360. - 180.
-        world_direction = rotation((0, 0, 1), -self.attitude[1]) @ np.asarray(direction)
-        self.position += (world_direction * (.06 * fraction) - self.position) * blend
+        if lateral:
+            ratios, world_direction = self.advance_transfer(dt, fraction)
+        else:
+            self.yaw_rate += (yaw_rate * fraction - self.yaw_rate) * blend
+            self.yaw += self.yaw_rate * dt
+            world_direction = rotation((0, 0, 1), -self.attitude[1]) @ direction
+            self.position += (world_direction * (OFFSET_LIMIT * fraction) - self.position) * blend
+            ratios = HEAVE_RATIOS * direction[2] if direction[2] else np.array(thrust)[ROTOR_SIDES]
+        self.yaw = (self.yaw + 180.) % 360. - 180.
+        self.rpm += (ratios * (RPM_LIMIT * fraction) - self.rpm) * blend
         self.flow += (world_direction * fraction - self.flow) * blend
-        for i, (_, _, _, side, sign) in enumerate(ROTORS):
-            self.angles[i] = (self.angles[i] + self.rpm[side] * sign / 60. * 360. * dt * .15) % 360.
+        for i, (_, _, _, _, sign) in enumerate(ROTORS):
+            self.angles[i] = (self.angles[i] + self.rpm[i] * sign / 60. * 360. * dt * .15) % 360.
+        self.rpm[(ratios == 0) & (np.abs(self.rpm) < .5)] = 0.
         if self.code == 'STOP':
             # 指示归零后清掉指数衰减的残值，使艇体和桨叶确实停住。
-            self.rpm[np.abs(self.rpm) < .5] = 0.
             self.position[np.abs(self.position) < 1e-4] = 0.
             self.flow[np.abs(self.flow) < .001] = 0.
             if abs(self.yaw_rate) < .02:
@@ -291,6 +356,9 @@ class Scene:
         self.hull.prop.interpolation = 'Phong'
         meshes = {radius: make_rotor(radius) for radius in {rotor[2] for rotor in ROTORS}}
         self.rotors = []
+        self.thrust_arrows = []
+        arrow_mesh = pv.Arrow(direction=(1, 0, 0), tip_length=.32,
+                              tip_radius=.013, shaft_radius=.0045)
         for center, axis, radius, _, _ in ROTORS:
             actor = self.view.add_mesh(meshes[radius], color='#72dfce', ambient=.12,
                                        diffuse=.85, specular=.26, specular_power=24,
@@ -298,6 +366,11 @@ class Scene:
                                        name=f'桨组 {len(self.rotors) + 1}')
             actor.prop.interpolation = 'Phong'
             self.rotors.append((actor, align_rotor(axis), np.asarray(center)))
+            arrow = self.view.add_mesh(arrow_mesh, name=f'推力 {len(self.rotors)}',
+                                       color=THRUST_COLOR, lighting=False, pickable=False,
+                                       reset_camera=False, render=False)
+            arrow.SetVisibility(False)
+            self.thrust_arrows.append(arrow)
 
         rng = np.random.default_rng(62026)
         self.stream_min = np.array((-.91, -.68, self.floor + .012))
@@ -354,8 +427,18 @@ class Scene:
         hull_pose = transform(attitude, motion.position)
         self.hull.user_matrix = hull_pose
         for i, (actor, alignment, center) in enumerate(self.rotors):
-            spin = rotation((1, 0, 0), motion.angles[i])
-            actor.user_matrix = hull_pose @ transform(alignment @ spin, center)
+            mount = hull_pose @ transform(alignment, center)
+            actor.user_matrix = mount @ transform(rotation((1, 0, 0), motion.angles[i]), (0, 0, 0))
+            arrow = self.thrust_arrows[i]
+            rpm = float(motion.rpm[i])
+            arrow.SetVisibility(abs(rpm) >= 5.)
+            if abs(rpm) >= 5.:
+                # 复用同一网格，箭头沿桨轴改变正负和长度，独立于桨叶的视觉自转。
+                sign = math.copysign(1., rpm)
+                length = .04 + .14 * abs(rpm) / RPM_LIMIT
+                glyph = np.diag((sign * length, sign, 1., 1.))
+                glyph[0, 3] = sign * .052
+                arrow.user_matrix = mount @ glyph
         for shadow in self.shadows:
             shadow.position = (*motion.position[:2], 0.)
             shadow.orientation = (0., 0., -yaw)
@@ -431,6 +514,7 @@ QPlainTextEdit { background: #10202a; border: 1px solid #344956; border-radius: 
 QFrame#line { color: #344853; }
 QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
 QFrame#sceneStatus QLabel { background: transparent; }
+QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
 '''
 
 
@@ -506,6 +590,8 @@ class MainWindow(QMainWindow):
                 button = QPushButton(f'{name}  {key}' if code != 'STOP' else name)
                 button.setAccessibleName(f'{name}（快捷键 {key}）')
                 button.setToolTip(f'{name}（{key}）')
+                if code in LATERAL_COMMANDS:
+                    button.setToolTip(f'{name}（{key}）：转向、推进、回正')
                 button.setCheckable(code != 'STOP')
                 button.setProperty('stop', code == 'STOP')
                 button.clicked.connect(lambda _checked=False, selected=code: self.select_command(selected))
@@ -545,7 +631,8 @@ class MainWindow(QMainWindow):
         table.setVerticalSpacing(4)
         table.setColumnStretch(1, 1)
         self.status = {}
-        for row, name in enumerate(('当前动作', '左舷 · 3 桨', '右舷 · 3 桨', '俯仰 / 偏航 / 横滚', '渲染帧率')):
+        for row, name in enumerate(('当前动作', '首桨 · 左 / 右', '中桨 · 左 / 右',
+                                    '尾桨 · 左 / 右', '俯仰 / 偏航 / 横滚', '渲染帧率')):
             table.addWidget(label(name, muted=True), row, 0)
             value = label(name='statusValue')
             table.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
@@ -578,6 +665,9 @@ class MainWindow(QMainWindow):
         self.scene_speed = label(muted=True)
         row.addWidget(self.scene_command)
         row.addWidget(self.scene_speed)
+        legend = label('→ 仿真推力', 'thrustLegend')
+        legend.setToolTip('箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
+        row.addWidget(legend)
         row.addStretch(1)
         row.addWidget(label(f'{self.locale.toString(self.triangle_count)} 个三角面', muted=True))
         return bar
@@ -618,10 +708,15 @@ class MainWindow(QMainWindow):
     def update_readouts(self):
         action = COMMANDS[self.motion.code][0]
         display = '待机' if self.motion.code == 'STOP' and not np.any(self.motion.rpm) else action
+        if self.motion.code in LATERAL_COMMANDS and self.motion.previous_code == self.motion.code:
+            display = f'{display} · {self.motion.transfer_phase}'
         self.status['当前动作'].setText(display)
-        for name, rpm in zip(('左舷 · 3 桨', '右舷 · 3 桨'), self.motion.rpm):
-            sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
-            self.status[name].setText(f'{sign}{self.locale.toString(round(abs(rpm)))} rpm')
+        for station, right, left in zip(('尾', '中', '首'), self.motion.rpm[0::2], self.motion.rpm[1::2]):
+            values = []
+            for rpm in (left, right):
+                sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
+                values.append(f'{sign}{self.locale.toString(round(abs(rpm)))}')
+            self.status[f'{station}桨 · 左 / 右'].setText(f'{values[0]} / {values[1]} rpm')
         self.status['俯仰 / 偏航 / 横滚'].setText(' / '.join(
             f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
             for value in self.motion.attitude))
