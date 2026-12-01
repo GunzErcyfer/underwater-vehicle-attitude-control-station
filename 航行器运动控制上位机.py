@@ -1,0 +1,648 @@
+# -*- coding: utf-8 -*-
+"""小海龙运动控制上位机。
+
+安装依赖：python -m pip install PySide6 pyvista pyvistaqt numpy
+运行程序：python 航行器运动控制上位机.py
+指定模型：python 航行器运动控制上位机.py --stl "D:\\模型\\小海龙.stl"
+使用方法：点击或按 W/S、A/D、Q/E、R/F 锁定动作，再按一次或按空格停机。
+          调节速度条后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
+场景坐标：+X 指向船头，+Y 指向左舷，+Z 向上。正俯仰抬头，正偏航右偏，正横滚右舷下沉。
+"""
+
+import argparse
+import math
+import os
+from pathlib import Path
+import re
+import sys
+from time import perf_counter
+
+import numpy as np
+from PySide6.QtCore import QLocale, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget,
+)
+
+os.environ['QT_API'] = 'pyside6'
+import pyvista as pv
+from pyvistaqt import QtInteractor
+
+
+# ─── 配置常量 ────────────────────────────────────────────────────────
+STL_PATH = Path(r'D:\大学\extra pro max++\001鱼组\001航行器\2026小海龙\sw模型\小海龙.stl')
+MODEL_FORWARD = (0, 0, 1)
+MODEL_UP = (0, 1, 0)
+WINDOW_TITLE = '航行器运动控制上位机'
+
+# 每行给出标定桨心、朝向、半径、所属舷与视觉旋向。前后桨轴各自倾斜约 46°。
+ROTORS = (
+    ((-.286, -.165, .045), (.695, 0, .719), .035, 1, 1),
+    ((-.286,  .165, .045), (.695, 0, .719), .035, 0, -1),
+    (( .010, -.146, .050), (1., 0, 0),     .035, 1, 1),
+    (( .010,  .146, .050), (1., 0, 0),     .035, 0, -1),
+    (( .286, -.165, .045), (.695, 0, -.719), .035, 1, 1),
+    (( .286,  .165, .045), (.695, 0, -.719), .035, 0, -1),
+)
+
+# 标签、键位、舷侧转速比例、艇体局部位移方向、俯仰、横滚及偏航角速度。
+COMMANDS = {
+    'FWD':    ('前进', 'W', (1., 1.),     (1, 0, 0),  -6.,  0.,   0.),
+    'BWD':    ('后退', 'S', (-.7, -.7),  (-1, 0, 0),   6.,  0.,   0.),
+    'LEFT':   ('左移', 'A', (-.35, .95), (0, 1, 0),    0., -9.,   0.),
+    'RIGHT':  ('右移', 'D', (.95, -.35), (0, -1, 0),   0.,  9.,   0.),
+    'TURN_L': ('左转', 'Q', (-.7, .7),   (0, 0, 0),    0.,  0., -35.),
+    'TURN_R': ('右转', 'E', (.7, -.7),   (0, 0, 0),    0.,  0.,  35.),
+    'UP':     ('上浮', 'R', (.55, .55),  (0, 0, 1),    0.,  0.,   0.),
+    'DOWN':   ('下潜', 'F', (-.55, -.55),(0, 0, -1),   0.,  0.,   0.),
+    'STOP':   ('停止', '空格', (0., 0.), (0, 0, 0),    0.,  0.,   0.),
+}
+
+
+# ─── STL 解析 ────────────────────────────────────────────────────────
+def read_stl(path):
+    """由 Python 打开中文路径。文件大小符合二进制结构时优先按二进制读。"""
+    content = path.read_bytes()
+    if len(content) >= 84:
+        count = int.from_bytes(content[80:84], 'little')
+        if count and len(content) == 84 + 50 * count:
+            layout = np.dtype([('法线', '<f4', 3), ('顶点', '<f4', (3, 3)), ('属性', '<u2')])
+            return np.frombuffer(content, layout, count=count, offset=84)['顶点']
+
+    number = rb'([+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)'
+    stl_vertex = rb'(?im)^[ \t]*vertex[ \t]+' + rb'[ \t]+'.join([number] * 3) + rb'[ \t\r]*$'
+    vertices = re.findall(stl_vertex, content)
+    if not vertices or len(vertices) % 3:
+        raise ValueError('STL 格式无效或文件不完整。')
+    return np.asarray(vertices, dtype=np.float32).reshape(-1, 3, 3)
+
+
+# ─── 归一化 ──────────────────────────────────────────────────────────
+def unit(vector):
+    length = np.linalg.norm(vector)
+    if not np.isfinite(length) or length < 1e-10:
+        raise ValueError('模型方向必须是有限且非零的向量。')
+    return np.asarray(vector, dtype=float) / length
+
+
+def normalized_hull(path):
+    triangles = read_stl(path)
+    vertices = triangles.reshape(-1, 3)
+    if not np.isfinite(vertices).all():
+        raise ValueError('STL 顶点含有无效坐标。')
+    forward = unit(MODEL_FORWARD)
+    left = unit(np.cross(unit(MODEL_UP), forward))
+    up = np.cross(forward, left)
+    vertices = vertices @ np.column_stack((forward, left, up))
+    lo, hi = vertices.min(axis=0), vertices.max(axis=0)
+    length = hi[0] - lo[0]
+    if length < 1e-10:
+        raise ValueError('模型在船头方向上的长度为零。')
+    vertices = ((vertices - (lo + hi) / 2) / length).astype(np.float32)
+    faces = np.full((len(triangles), 4), 3, dtype=np.int64)
+    faces[:, 1:] = np.arange(len(vertices)).reshape(-1, 3)
+    mesh = pv.PolyData(vertices, faces=faces.ravel()).clean(tolerance=1e-6)
+    # 重叠壳体共用顶点时，在锐边拆分法线，避免暗纹和折痕。
+    mesh = mesh.compute_normals(point_normals=True, cell_normals=False,
+                                consistent_normals=True, auto_orient_normals=True,
+                                split_vertices=True, feature_angle=35.0)
+    return mesh, len(triangles)
+
+
+# ─── 姿态与旋转矩阵 ──────────────────────────────────────────────────
+def rotation(axis, degrees):
+    x, y, z = axis
+    angle = math.radians(degrees)
+    cross = np.array(((0., -z, y), (z, 0., -x), (-y, x, 0.)))
+    return np.eye(3) + math.sin(angle) * cross + (1. - math.cos(angle)) * (cross @ cross)
+
+
+def align_rotor(axis):
+    forward = np.array((1., 0., 0.))
+    axis = unit(axis)
+    normal = np.cross(forward, axis)
+    magnitude = np.linalg.norm(normal)
+    cosine = axis[0]
+    if magnitude < 1e-10:
+        return np.eye(3) if cosine > 0 else rotation((0, 0, 1), 180.)
+    return rotation(normal / magnitude, math.degrees(math.atan2(magnitude, cosine)))
+
+
+def transform(orientation, position):
+    matrix = np.eye(4)
+    matrix[:3, :3] = orientation
+    matrix[:3, 3] = position
+    return matrix
+
+
+def attitude_matrix(pitch, yaw, roll):
+    return (rotation((0, 0, 1), -yaw) @ rotation((0, 1, 0), -pitch)
+            @ rotation((1, 0, 0), roll))
+
+
+# ─── 转子生成 ────────────────────────────────────────────────────────
+def make_rotor(radius):
+    # 四叶片沿 +X 轴建模。弦向偏移和轴向扭转让静止时仍能辨认桨叶前后。
+    points, faces = [], []
+    for blade in range(4):
+        start = len(points)
+        for span, chord, sweep in ((.17, .23, -.07), (.40, .33, -.09),
+                                   (.67, .30, -.03), (.86, .19, .05), (.98, .025, .11)):
+            for edge, skin in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                local = np.array((edge * chord * (.28 - .19 * span) + skin * .026,
+                                  span, sweep + edge * chord / 2)) * radius
+                points.append(rotation((1, 0, 0), blade * 90.) @ local)
+        faces.append([4, start, start + 1, start + 2, start + 3])
+        for section in range(4):
+            base = start + section * 4
+            for edge in range(4):
+                i, j = base + edge, base + (edge + 1) % 4
+                faces.append([4, i, i + 4, j + 4, j])
+        faces.append([4, start + 19, start + 18, start + 17, start + 16])
+    blades = pv.PolyData(np.array(points), faces=np.asarray(faces).ravel())
+    hub = pv.Cylinder(direction=(1, 0, 0), radius=radius * .185,
+                      height=radius * .31, resolution=24)
+    return blades.merge(hub).clean().compute_normals(
+        point_normals=True, cell_normals=False, auto_orient_normals=True,
+        split_vertices=True, feature_angle=45.)
+
+
+# ─── 运动状态机 ──────────────────────────────────────────────────────
+class Motion:
+    def __init__(self):
+        self.code, self.speed = 'STOP', 60
+        self.rpm = np.zeros(2)
+        self.position = np.zeros(3)
+        self.flow = np.zeros(3)
+        self.pitch = self.yaw = self.roll = self.yaw_rate = 0.
+        self.external_attitude = np.zeros(3)
+        self.angles = np.array([16., 41., 36., 60., 22., 52.])
+
+    @property
+    def attitude(self):
+        pitch, yaw, roll = np.array((self.pitch, self.yaw, self.roll)) + self.external_attitude
+        return pitch, (yaw + 180.) % 360. - 180., roll
+
+    @property
+    def effective_speed(self):
+        # 以当前舷侧最高绝对转速占额定值的比例，直观表示演示响应速度。
+        return round(float(np.max(np.abs(self.rpm))) / 15.)
+
+    def advance(self, dt):
+        _, _, thrust, direction, pitch, roll, yaw_rate = COMMANDS[self.code]
+        fraction = self.speed / 100.
+        tau = .50 if self.code == 'STOP' else .35
+        blend = -math.expm1(-dt / tau)
+        self.rpm += (np.array(thrust) * (1500. * fraction) - self.rpm) * blend
+        self.pitch += (pitch * fraction - self.pitch) * blend
+        self.roll += (roll * fraction - self.roll) * blend
+        self.yaw_rate += (yaw_rate * fraction - self.yaw_rate) * blend
+        self.yaw = (self.yaw + self.yaw_rate * dt + 180.) % 360. - 180.
+        world_direction = rotation((0, 0, 1), -self.attitude[1]) @ np.asarray(direction)
+        self.position += (world_direction * (.06 * fraction) - self.position) * blend
+        self.flow += (world_direction * fraction - self.flow) * blend
+        for i, (_, _, _, side, sign) in enumerate(ROTORS):
+            self.angles[i] = (self.angles[i] + self.rpm[side] * sign / 60. * 360. * dt * .15) % 360.
+        if self.code == 'STOP':
+            # 指示归零后清掉指数衰减的残值，使艇体和桨叶确实停住。
+            self.rpm[np.abs(self.rpm) < .5] = 0.
+            self.position[np.abs(self.position) < 1e-4] = 0.
+            self.flow[np.abs(self.flow) < .001] = 0.
+            if abs(self.yaw_rate) < .02:
+                self.yaw_rate = 0.
+
+
+# ─── 3D 场景 ─────────────────────────────────────────────────────────
+def line_mesh(segments):
+    count = len(segments)
+    lines = np.full((count, 3), 2, dtype=np.int64)
+    lines[:, 1:] = np.arange(2 * count).reshape(-1, 2)
+    # 每条线的起点和终点连续存放，连接数组显式填入 lines。
+    return pv.PolyData(np.asarray(segments, dtype=np.float32).reshape(-1, 3), lines=lines.ravel())
+
+
+class Scene:
+    def __init__(self, parent, hull):
+        self.view = QtInteractor(parent, auto_update=False, multi_samples=0,
+                                 lighting='none', border=False)
+        self.view.setToolTip('拖动旋转，滚轮缩放，中键拖动平移')
+        self.view.set_background('#101e28', top='#203743')
+        self.view.disable_depth_peeling()
+        self.view.render_window.SetMultiSamples(0)
+        self.view.render_window.SetUseSRGBColorSpace(True)
+        self.floor = float(hull.bounds.z_min)
+        self.add_lights()
+        self.shadows = self.add_floor()
+        self.hull = self.view.add_mesh(hull, color='#92b1c0', ambient=.11, diffuse=.86,
+                                       specular=.20, specular_power=34, smooth_shading=False,
+                                       reset_camera=False, render=False)
+        # 渲染器插值已有的点法线，无需再次运行曲面平滑过滤。
+        self.hull.prop.interpolation = 'Phong'
+        meshes = {radius: make_rotor(radius) for radius in {rotor[2] for rotor in ROTORS}}
+        self.rotors = []
+        for center, axis, radius, _, _ in ROTORS:
+            actor = self.view.add_mesh(meshes[radius], color='#72dfce', ambient=.12,
+                                       diffuse=.85, specular=.26, specular_power=24,
+                                       smooth_shading=False, reset_camera=False, render=False,
+                                       name=f'桨组 {len(self.rotors) + 1}')
+            actor.prop.interpolation = 'Phong'
+            self.rotors.append((actor, align_rotor(axis), np.asarray(center)))
+
+        rng = np.random.default_rng(62026)
+        self.stream_min = np.array((-.91, -.68, self.floor + .012))
+        self.stream_range = np.array((1.82, 1.36, .47))
+        self.stream = rng.uniform(self.stream_min, self.stream_min + self.stream_range, (140, 3))
+        self.flow_mesh = line_mesh(np.repeat(self.stream[:, None, :], 2, axis=1))
+        self.flow_actor = self.view.add_mesh(self.flow_mesh, opacity=.25, color='#77afbb',
+                                            lighting=False, reset_camera=False, render=False)
+        self.flow_actor.SetVisibility(False)
+
+        self.view.camera_position = [(1.3, -2., 1.), (0., 0., -.018), (0., 0., 1.)]
+        self.view.enable_parallel_projection()
+        self.base_scale = .46
+        self.viewport_size = None
+        self.view.camera.parallel_scale = self.base_scale
+        self.view.reset_camera_clipping_range()
+
+    def fit_viewport(self):
+        size = self.view.size()
+        if size == self.viewport_size or size.width() <= 0:
+            return
+        # 在窄窗口给水平运动留余量，保持用户通过滚轮选定的相对缩放比例。
+        fitted_scale = max(.46, .56 * size.height() / size.width())
+        self.view.camera.parallel_scale *= fitted_scale / self.base_scale
+        self.base_scale, self.viewport_size = fitted_scale, size
+
+    def add_lights(self):
+        # 三盏相机灯功率和为 1.35，转动相机时主体仍可辨认。
+        for position, color, intensity in (((-.55, .9, 1.), '#e5f4fd', .70),
+                                            ((.88, .28, .55), '#c2e1ed', .36),
+                                            ((.32, -.65, -.42), '#e0f3f6', .29)):
+            self.view.add_light(pv.Light(position=position, focal_point=(0., 0., 0.),
+                                         color=color, intensity=intensity, light_type='camera light'))
+
+    def add_floor(self):
+        segments = []
+        for coordinate in np.linspace(-1.2, 1.2, 25):
+            segments.extend([[(coordinate, -1.2, self.floor), (coordinate, 1.2, self.floor)],
+                             [(-1.2, coordinate, self.floor), (1.2, coordinate, self.floor)]])
+        self.view.add_mesh(line_mesh(segments), color='#455b66', opacity=.35,
+                           lighting=False, reset_camera=False, render=False)
+        shadows = []
+        for dx, dy, opacity in ((.60, .245, .10), (.52, .202, .14), (.45, .158, .20)):
+            disc = pv.Disc(center=(0., 0., 0.), inner=0., outer=1., c_res=96)
+            disc.points *= (dx, dy, 1.)
+            disc.points[:, 2] = self.floor + .0006 + len(shadows) * .0003
+            shadows.append(self.view.add_mesh(disc, color='#080e15', opacity=opacity,
+                                              lighting=False, reset_camera=False, render=False))
+        return shadows
+
+    def apply_motion(self, motion, dt):
+        pitch, yaw, roll = motion.attitude
+        attitude = attitude_matrix(pitch, yaw, roll)
+        hull_pose = transform(attitude, motion.position)
+        self.hull.user_matrix = hull_pose
+        for i, (actor, alignment, center) in enumerate(self.rotors):
+            spin = rotation((1, 0, 0), motion.angles[i])
+            actor.user_matrix = hull_pose @ transform(alignment @ spin, center)
+        for shadow in self.shadows:
+            shadow.position = (*motion.position[:2], 0.)
+            shadow.orientation = (0., 0., -yaw)
+
+        drift = motion.flow
+        speed = float(np.linalg.norm(drift))
+        self.flow_actor.SetVisibility(speed >= .012)
+        if speed >= .012:
+            reverse = -drift / speed
+            self.stream[:] = self.stream_min + (self.stream + reverse * (.48 * dt * speed)
+                                                - self.stream_min) % self.stream_range
+            points = self.flow_mesh.points
+            points[0::2] = self.stream
+            points[1::2] = self.stream + reverse * (.014 + .035 * speed)
+            self.flow_mesh.GetPoints().Modified()
+
+
+# ─── 指令通道 ────────────────────────────────────────────────────────
+def crc8(data):
+    register = 0
+    for byte in data:
+        register ^= byte
+        for _ in range(8):
+            register = ((register << 1) ^ (0x07 if register & 0x80 else 0)) & 0xFF
+    return register
+
+
+def command_frame(code, speed):
+    body = f'CMD,{code},{speed}'
+    return f'${body}*{crc8(body.encode("ascii")):02X}'
+
+
+class LoopbackTransport(QObject):
+    received = Signal(str)
+
+    def send(self, frame):
+        # 从线上格式反解并重算 CRC，避免用 GUI 状态直接伪造成功回执。
+        match = re.fullmatch(r'\$(CMD,([A-Z_]+),([0-9]{1,3}))\*([0-9A-F]{2})', frame)
+        if match:
+            body, code, speed, checksum = match.groups()
+            valid_speed = int(speed) == 0 if code == 'STOP' else 10 <= int(speed) <= 100
+            valid = code in COMMANDS and valid_speed and crc8(body.encode('ascii')) == int(checksum, 16)
+            reply = f'$ACK,{code},{"OK" if valid else "ERR"}'
+        else:
+            reply = '$ACK,UNKNOWN,ERR'
+        QTimer.singleShot(45, self, lambda: self.received.emit(reply))
+
+
+# ─── 主窗口 ──────────────────────────────────────────────────────────
+STYLE = '''
+QWidget { background: #14232c; color: #dce8ee; font-size: 13px; }
+QWidget#controls { background: #172832; border-right: 1px solid #2f424e; }
+QWidget#controls QLabel, QWidget#controls QWidget#directionPad { background: transparent; }
+QLabel#heading { font-size: 19px; font-weight: 600; color: #f1f7f9; }
+QLabel#section { font-size: 14px; font-weight: 600; color: #eaf3f6; }
+QLabel[muted="true"] { color: #a6b9c3; }
+QLabel#speedValue { color: #9aeadc; font-size: 16px; font-weight: 600; }
+QLabel#statusValue { color: #e7f1f3; }
+QPushButton { background: #223742; border: 1px solid #3b525e; border-radius: 6px;
+              padding: 0 8px; min-height: 36px; color: #e1edf0; }
+QPushButton:hover { background: #2b4652; }
+QPushButton:checked { background: #194b48; border-color: #6ad3c0; color: #d4fff5; }
+QPushButton:focus { border-color: #b1eefa; }
+QPushButton[stop="true"] { color: #ffd6cb; }
+QSlider { outline: none; }
+QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #364e5a; }
+QSlider::sub-page:horizontal { background: #6cc6b5; border-radius: 3px; }
+QSlider::handle:horizontal { margin: -5px 0; width: 16px; height: 16px;
+                            border-radius: 8px; background: #c1f3e8; }
+QSlider:focus::handle:horizontal { border: 2px solid #ffffff; }
+QPlainTextEdit { background: #10202a; border: 1px solid #344956; border-radius: 6px;
+                 color: #cee0e7; padding: 6px; selection-background-color: #386a75; }
+QFrame#line { color: #344853; }
+QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
+QFrame#sceneStatus QLabel { background: transparent; }
+'''
+
+
+def label(text='', name='', muted=False):
+    widget = QLabel(text)
+    widget.setObjectName(name)
+    if muted:
+        widget.setProperty('muted', True)
+    return widget
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, model_path=STL_PATH):
+        super().__init__()
+        self.setWindowTitle(WINDOW_TITLE)
+        self.resize(1200, 800)
+        self.setMinimumSize(920, 690)
+        self.setStyleSheet(STYLE)
+        self.locale = QLocale('zh_CN')
+        self.motion = Motion()
+        self.transport = LoopbackTransport(self)
+        self.speed_debounce = QTimer(self, interval=250, singleShot=True)
+        self.speed_debounce.timeout.connect(lambda: self.send_command(self.motion.code))
+        self.buttons = {}
+
+        container = QWidget(self)
+        self.setCentralWidget(container)
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.make_controls())
+
+        hull, self.triangle_count = normalized_hull(model_path)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        self.scene = Scene(right, hull)
+        right_layout.addWidget(self.scene.view, 1)
+        right_layout.addWidget(self.make_scene_status())
+        layout.addWidget(right, 1)
+
+        self.transport.received.connect(lambda frame: self.log_frame('RX', frame))
+        self.scene.apply_motion(self.motion, 0.)
+        self.frame_timer = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
+        self.frame_timer.timeout.connect(self.on_frame)
+        self.last_time = self.sample_start = perf_counter()
+        self.frame_count = 0
+        self.fps = 0.
+        self.update_readouts()
+
+    def make_controls(self):
+        panel = QWidget()
+        panel.setObjectName('controls')
+        panel.setFixedWidth(330)
+        contents = QVBoxLayout(panel)
+        contents.setContentsMargins(20, 20, 20, 16)
+        contents.setSpacing(8)
+        contents.addWidget(label('小海龙 · 运动控制', 'heading'))
+        contents.addWidget(label('虚拟回环 · 指令与姿态演示', muted=True))
+        contents.addSpacing(5)
+        contents.addWidget(label('运动指令', 'section'))
+
+        pad = QWidget()
+        pad.setObjectName('directionPad')
+        grid = QGridLayout(pad)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8)
+        directions = (('TURN_L', 'FWD', 'TURN_R'), ('LEFT', 'STOP', 'RIGHT'), ('UP', 'BWD', 'DOWN'))
+        for row, codes in enumerate(directions):
+            for column, code in enumerate(codes):
+                name, key, *_ = COMMANDS[code]
+                button = QPushButton(f'{name}  {key}' if code != 'STOP' else name)
+                button.setAccessibleName(f'{name}（快捷键 {key}）')
+                button.setToolTip(f'{name}（{key}）')
+                button.setCheckable(code != 'STOP')
+                button.setProperty('stop', code == 'STOP')
+                button.clicked.connect(lambda _checked=False, selected=code: self.select_command(selected))
+                grid.addWidget(button, row, column)
+                grid.setColumnStretch(column, 1)
+                self.buttons[code] = button
+                sequence = QKeySequence(Qt.Key.Key_Space if code == 'STOP' else key)
+                shortcut = QShortcut(sequence, self)
+                shortcut.setAutoRepeat(False)
+                shortcut.activated.connect(lambda selected=code: self.select_command(selected))
+        contents.addWidget(pad)
+        contents.addSpacing(6)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(label('指令速度', 'section'))
+        self.speed_value = label(f'{self.motion.speed}%', 'speedValue')
+        speed_row.addWidget(self.speed_value, 0, Qt.AlignmentFlag.AlignRight)
+        contents.addLayout(speed_row)
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(10, 100)
+        self.speed_slider.setValue(self.motion.speed)
+        self.speed_slider.setFixedHeight(24)
+        self.speed_slider.setAccessibleName('指令速度，百分比')
+        self.speed_slider.valueChanged.connect(self.set_speed)
+        contents.addWidget(self.speed_slider)
+        endpoints = QHBoxLayout()
+        endpoints.addWidget(label('10%', muted=True))
+        endpoints.addWidget(label('100%', muted=True), 0, Qt.AlignmentFlag.AlignRight)
+        contents.addLayout(endpoints)
+
+        line = QFrame()
+        line.setObjectName('line')
+        line.setFrameShape(QFrame.Shape.HLine)
+        contents.addWidget(line)
+        contents.addWidget(label('实时状态', 'section'))
+        table = QGridLayout()
+        table.setVerticalSpacing(4)
+        table.setColumnStretch(1, 1)
+        self.status = {}
+        for row, name in enumerate(('当前动作', '左舷 · 3 桨', '右舷 · 3 桨', '俯仰 / 偏航 / 横滚', '渲染帧率')):
+            table.addWidget(label(name, muted=True), row, 0)
+            value = label(name='statusValue')
+            table.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
+            self.status[name] = value
+        contents.addLayout(table)
+        contents.addSpacing(7)
+
+        contents.addWidget(label('指令日志', 'section'))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setAccessibleName('指令收发日志')
+        self.log.setPlaceholderText('操作后显示发送报文与回执')
+        self.log.setMaximumBlockCount(600)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log.setFont(QFont('Consolas', 9))
+        self.log.setMinimumHeight(70)
+        contents.addWidget(self.log, 1)
+        self.hint = label('再次按同一指令退出 · 空格停机', muted=True)
+        contents.addWidget(self.hint)
+        return panel
+
+    def make_scene_status(self):
+        bar = QFrame()
+        bar.setObjectName('sceneStatus')
+        bar.setFixedHeight(34)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 0, 16, 0)
+        row.setSpacing(16)
+        self.scene_command = label()
+        self.scene_speed = label(muted=True)
+        row.addWidget(self.scene_command)
+        row.addWidget(self.scene_speed)
+        row.addStretch(1)
+        row.addWidget(label(f'{self.locale.toString(self.triangle_count)} 个三角面', muted=True))
+        return bar
+
+    def select_command(self, selected):
+        code = 'STOP' if selected == self.motion.code else selected
+        self.speed_debounce.stop()
+        self.motion.code = code
+        for motion_code, button in self.buttons.items():
+            if button.isCheckable():
+                button.setChecked(motion_code == code)
+        self.update_readouts()
+        self.send_command(code)
+
+    def set_speed(self, speed):
+        self.motion.speed = speed
+        self.speed_value.setText(f'{speed}%')
+        self.speed_debounce.start()
+
+    def send_command(self, code):
+        """唯一的发送入口。在这里把回环通道替换为真实串口。"""
+        speed = 0 if code == 'STOP' else self.motion.speed
+        frame = command_frame(code, speed)
+        self.log_frame('TX', frame)
+        self.transport.send(frame)
+
+    def log_frame(self, direction, frame):
+        self.log.appendPlainText(f'{direction}  {frame}')
+        self.log.moveCursor(QTextCursor.MoveOperation.End)
+
+    def update_attitude(self, pitch, yaw, roll):
+        """叠加外部姿态，单位为度。必须在 GUI 线程调用，跨线程用 Qt 信号转发。"""
+        adjustment = np.asarray((pitch, yaw, roll), dtype=float)
+        if not np.isfinite(adjustment).all():
+            raise ValueError('姿态角必须是有限数值。')
+        self.motion.external_attitude[:] = adjustment
+
+    def update_readouts(self):
+        action = COMMANDS[self.motion.code][0]
+        display = '待机' if self.motion.code == 'STOP' and not np.any(self.motion.rpm) else action
+        self.status['当前动作'].setText(display)
+        for name, rpm in zip(('左舷 · 3 桨', '右舷 · 3 桨'), self.motion.rpm):
+            sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
+            self.status[name].setText(f'{sign}{self.locale.toString(round(abs(rpm)))} rpm')
+        self.status['俯仰 / 偏航 / 横滚'].setText(' / '.join(
+            f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
+            for value in self.motion.attitude))
+        self.status['渲染帧率'].setText(f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—')
+        self.scene_command.setText(f'当前指令  {display}')
+        self.scene_speed.setText(f'实际速度  {self.motion.effective_speed}%')
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.last_time = self.sample_start = perf_counter()
+        self.frame_count = 0
+        self.frame_timer.start()
+
+    def on_frame(self):
+        now = perf_counter()
+        dt = min(now - self.last_time, .10)
+        self.last_time = now
+        self.motion.advance(dt)
+        self.scene.fit_viewport()
+        self.scene.apply_motion(self.motion, dt)
+        self.scene.view.render()
+        self.frame_count += 1
+        end = perf_counter()
+        elapsed = end - self.sample_start
+        if elapsed >= .40:
+            self.fps = self.frame_count / elapsed
+            self.frame_count = 0
+            self.sample_start = end
+            self.update_readouts()
+
+    def closeEvent(self, event):
+        self.frame_timer.stop()
+        self.speed_debounce.stop()
+        self.scene.view.close()
+        super().closeEvent(event)
+
+
+# ─── 启动入口 ────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(description=WINDOW_TITLE)
+    parser.add_argument('--stl', type=Path, metavar='模型路径', help='指定小海龙 STL 文件')
+    argument = parser.parse_args()
+    nearby_stl = Path(__file__).resolve().with_name('小海龙.stl')
+    model_path = argument.stl or (nearby_stl if nearby_stl.is_file() else STL_PATH)
+    app = QApplication([sys.argv[0]])
+    app.setFont(QFont('Microsoft YaHei UI', 10))
+    try:
+        window = MainWindow(model_path)
+    except (OSError, ValueError) as error:
+        QMessageBox.critical(None, WINDOW_TITLE, f'无法载入模型。\n\n{model_path}\n\n{error}')
+        return 1
+    window.show()
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+
+
+# ─── 附录  串口替换示例 ──────────────────────────────────────────────
+# 真机版可另装 pyserial，然后提供同名 send 和 received 信号的串口通道。
+# class SerialTransport(QObject):
+#     received = Signal(str)
+#
+#     def __init__(self, port, baudrate, parent=None):
+#         super().__init__(parent)
+#         import serial
+#         self.link = serial.Serial(port, baudrate, timeout=.05, write_timeout=.25)
+#
+#     def send(self, frame):
+#         self.link.write((frame + '\r\n').encode('ascii'))
+#
+# 端口、波特率、行结束符与超时以实机协议为准。在线程中收发，收到一整行后通过
+# received 信号转给 GUI。真机应将读回的舷侧转速作为桨速数据来源，并在退出时关闭串口。
