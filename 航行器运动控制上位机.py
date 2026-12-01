@@ -79,10 +79,12 @@ from PySide6.QtWidgets import (
 os.environ['QT_API'] = 'pyside6'
 import pyvista as pv
 from pyvistaqt import QtInteractor
+from vtkmodules.vtkRenderingCore import vtkAssembly
 
 
 # ─── 配置常量 ────────────────────────────────────────────────────────
 STL_PATH = Path(r'D:\大学\extra pro max++\001鱼组\001航行器\2026小海龙\sw模型\小海龙.stl')
+SEABED_PATH = Path(__file__).resolve().parent / 'assets' / 'seabed.glb'
 MODEL_FORWARD = (0, 0, 1)
 MODEL_UP = (0, 1, 0)
 WINDOW_TITLE = '航行器运动控制上位机'
@@ -347,6 +349,9 @@ class Scene:
         self.view.render_window.SetMultiSamples(0)
         self.view.render_window.SetUseSRGBColorSpace(True)
         self.floor = float(hull.bounds.z_min)
+        self.seabed = None
+        self.seabed_enabled = False
+        self.seabed_error = '海底场景资产未加载'
         self.add_lights()
         self.shadows = self.add_floor()
         self.hull = self.view.add_mesh(hull, color='#92b1c0', ambient=.11, diffuse=.86,
@@ -381,11 +386,64 @@ class Scene:
                                             lighting=False, reset_camera=False, render=False)
         self.flow_actor.SetVisibility(False)
 
-        self.view.camera_position = [(1.3, -2., 1.), (0., 0., -.018), (0., 0., 1.)]
+        if SEABED_PATH.is_file():
+            self.load_seabed(SEABED_PATH)
+
+        camera_height = .71 if self.seabed_enabled else 1.
+        self.view.camera_position = [(1.3, -2., camera_height), (0., 0., -.018), (0., 0., 1.)]
         self.view.enable_parallel_projection()
         self.base_scale = .46
         self.viewport_size = None
         self.view.camera.parallel_scale = self.base_scale
+        self.view.reset_camera_clipping_range()
+
+    def load_seabed(self, path):
+        renderer = self.view.renderer
+        prior = {actor.GetAddressAsString('') for actor in renderer.GetActors()}
+        self.view.import_gltf(path, set_camera=False)
+        actors = [actor for actor in renderer.GetActors() if actor.GetAddressAsString('') not in prior]
+        if not actors:
+            self.seabed_error = '海底场景未能导入，当前显示网格'
+            return
+
+        # glTF 使用 Y 轴朝上，原窗口使用 Z 轴朝上。整体旋转保留各个网格的原始相对位置。
+        self.seabed = vtkAssembly()
+        for actor in actors:
+            renderer.RemoveActor(actor)
+            self.seabed.AddPart(actor)
+        self.seabed.RotateX(90.)
+        self.seabed.PickableOff()
+        renderer.AddActor(self.seabed)
+
+        self.seabed_light = pv.Light(position=(.12, -.45, 2.6), focal_point=(0., 0., -.32),
+                                    intensity=.42, color='#bfddea', light_type='scene light')
+        self.view.add_light(self.seabed_light)
+
+        rng = np.random.default_rng(1226)
+        self.bubble_base = rng.uniform((-.94, -.66, -.275), (.94, .66, .43), size=(24, 3))
+        self.bubbles = pv.PolyData(self.bubble_base.astype(np.float32))
+        self.bubble_actor = self.view.add_mesh(self.bubbles, color='#9bd8de', opacity=.36,
+                                              point_size=4., render_points_as_spheres=True,
+                                              lighting=False, pickable=False,
+                                              reset_camera=False, render=False)
+        self.bubble_time = 0.
+        self.seabed_error = ''
+        self.set_seabed_visible(True)
+
+    def set_seabed_visible(self, visible):
+        if self.seabed is None:
+            return
+        self.seabed_enabled = visible
+        self.seabed.SetVisibility(visible)
+        self.seabed_light.SetSwitch(visible)
+        self.bubble_actor.SetVisibility(visible)
+        self.grid_actor.SetVisibility(not visible)
+        for shadow in self.shadows:
+            shadow.SetVisibility(not visible)
+        if visible:
+            self.view.set_background('#16404b', top='#071923')
+        else:
+            self.view.set_background('#101e28', top='#203743')
         self.view.reset_camera_clipping_range()
 
     def fit_viewport(self):
@@ -410,8 +468,8 @@ class Scene:
         for coordinate in np.linspace(-1.2, 1.2, 25):
             segments.extend([[(coordinate, -1.2, self.floor), (coordinate, 1.2, self.floor)],
                              [(-1.2, coordinate, self.floor), (1.2, coordinate, self.floor)]])
-        self.view.add_mesh(line_mesh(segments), color='#455b66', opacity=.35,
-                           lighting=False, reset_camera=False, render=False)
+        self.grid_actor = self.view.add_mesh(line_mesh(segments), color='#455b66', opacity=.35,
+                                             lighting=False, reset_camera=False, render=False)
         shadows = []
         for dx, dy, opacity in ((.60, .245, .10), (.52, .202, .14), (.45, .158, .20)):
             disc = pv.Disc(center=(0., 0., 0.), inner=0., outer=1., c_res=96)
@@ -442,6 +500,13 @@ class Scene:
         for shadow in self.shadows:
             shadow.position = (*motion.position[:2], 0.)
             shadow.orientation = (0., 0., -yaw)
+
+        if self.seabed_enabled:
+            self.bubble_time += dt
+            points = self.bubbles.points
+            points[:, 2] = -.275 + (self.bubble_base[:, 2] + .275 + self.bubble_time * .038) % .705
+            points[:, 0] = self.bubble_base[:, 0] + .009 * np.sin(self.bubble_time + 14 * self.bubble_base[:, 1])
+            self.bubbles.GetPoints().Modified()
 
         drift = motion.flow
         speed = float(np.linalg.norm(drift))
@@ -515,6 +580,8 @@ QFrame#line { color: #344853; }
 QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
 QFrame#sceneStatus QLabel { background: transparent; }
 QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
+QPushButton#seabedToggle { min-height: 22px; max-height: 24px; padding: 0 8px; }
+QPushButton#seabedToggle:disabled { color: #92a6ae; border-color: #344956; }
 '''
 
 
@@ -669,6 +736,15 @@ class MainWindow(QMainWindow):
         legend.setToolTip('箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
         row.addWidget(legend)
         row.addStretch(1)
+        mode = QPushButton('海底')
+        mode.setObjectName('seabedToggle')
+        mode.setAccessibleName('切换海底场景与网格')
+        mode.setToolTip(self.scene.seabed_error or '切换海底场景与网格')
+        mode.setCheckable(True)
+        mode.setEnabled(self.scene.seabed is not None)
+        mode.setChecked(self.scene.seabed_enabled)
+        mode.toggled.connect(self.scene.set_seabed_visible)
+        row.addWidget(mode)
         row.addWidget(label(f'{self.locale.toString(self.triangle_count)} 个三角面', muted=True))
         return bar
 
