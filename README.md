@@ -4,12 +4,15 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 ## 启动
 
+在 Windows 上安装 Python 3.10 或更高版本，把 `小海龙.stl` 放在程序旁边，再双击 `一键启动上位机.cmd`。本机缺少依赖时，启动器会先下载到项目的 `.runtime` 目录。完成首次启动后，也可从 VS Code 直接运行 Python 文件。
+
+模型在其他目录时，从 PowerShell 指定本机路径。
+
 ```powershell
-python -m pip install PySide6 pyvista pyvistaqt numpy
-python '.\航行器运动控制上位机.py' --stl 'D:\模型\小海龙.stl'
+& '.\一键启动上位机.cmd' --stl 'D:\模型\小海龙.stl'
 ```
 
-请将命令中的路径替换为本机的小海龙 STL。也可以把 `小海龙.stl` 放在程序旁边，再省略 `--stl`。默认速度为 60%。
+默认速度为 60%。
 
 | 快捷键 | 动作 |
 |---|---|

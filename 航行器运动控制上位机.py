@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """小海龙运动控制上位机。
 
-安装依赖：python -m pip install PySide6 pyvista pyvistaqt numpy
+一键启动：双击同目录的「一键启动上位机.cmd」，缺少依赖时会安装到项目目录。
 运行程序：python 航行器运动控制上位机.py
 指定模型：python 航行器运动控制上位机.py --stl "D:\\模型\\小海龙.stl"
 使用方法：点击或按 W/S、A/D、Q/E、R/F 锁定动作，再按一次或按空格停机。
@@ -10,12 +10,62 @@
 """
 
 import argparse
+from importlib import invalidate_caches
+from importlib.util import find_spec
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+from sysconfig import get_platform
+from tempfile import TemporaryDirectory
 from time import perf_counter
+
+
+def prepare_dependencies(install):
+    app_dir = Path(__file__).resolve().parent
+    work = app_dir.parent / 'work'
+    cache_root = work if app_dir.name == 'outputs' and work.is_dir() else app_dir / '.runtime'
+    runtime = cache_root / f'deps-{sys.implementation.cache_tag}-{get_platform()}'
+    modules = ('PySide6', 'pyvista', 'pyvistaqt', 'numpy', 'vtkmodules')
+
+    # 优先加载项目已验证的依赖，避免 VS Code 选择同一解释器时看不到它们。
+    if runtime.is_dir():
+        sys.path.insert(0, str(runtime))
+    if all(find_spec(module) is not None for module in modules):
+        return
+    if not install:
+        raise SystemExit('缺少上位机依赖。请双击「一键启动上位机.cmd」完成安装。')
+
+    cache_root.mkdir(exist_ok=True)
+    print('正在安装上位机依赖，首次启动需要联网。', flush=True)
+    with TemporaryDirectory(prefix='install-', dir=cache_root) as temporary:
+        target = Path(temporary) / 'deps'
+        command = [sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+                   '--only-binary=:all:', '--target', str(target), 'PySide6==6.11.2',
+                   'pyvista==0.49.3', 'pyvistaqt==0.14.1', 'vtk==9.7.2', 'numpy>=2.2.6,<2.5']
+        try:
+            subprocess.run(command, check=True)
+            # 先装进临时目录，成功后一次移动，重试时不会误用安装到一半的文件。
+            if not runtime.exists():
+                try:
+                    target.rename(runtime)
+                except FileExistsError:
+                    pass
+            if str(runtime) not in sys.path:
+                sys.path.insert(0, str(runtime))
+            invalidate_caches()
+            if not all(find_spec(module) is not None for module in modules):
+                raise SystemExit(f'项目依赖目录不完整，请移走该目录后重试：{runtime}')
+        except subprocess.CalledProcessError as error:
+            raise SystemExit('安装上位机依赖失败。请检查 Python 的 pip 和网络，再重试。') from error
+
+
+install_dependencies = __name__ == '__main__' and '--install-deps' in sys.argv[1:]
+if install_dependencies:
+    sys.argv.remove('--install-deps')
+prepare_dependencies(install_dependencies)
 
 import numpy as np
 from PySide6.QtCore import QLocale, QObject, Qt, QTimer, Signal
