@@ -1,5 +1,11 @@
 # 版本记录
 
+## main 分支
+
+- 统一启动入口和文件命名，将艇体 STL、海底 GLB 和参考图收纳到项目内。
+- 提供水流速度和方向调节、小地图、半透明空气墙和渐进式悬停。
+- 水平航行范围扩大至 X ±2.90、Y ±1.80 个艇长，底部采用固定限位平面。
+
 ## [v0.5](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.5)
 
 - 在 3D 视窗绘制航迹和触限点，记录位置、姿态、指令、转速及回起点事件。

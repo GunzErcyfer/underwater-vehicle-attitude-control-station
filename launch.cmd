@@ -2,12 +2,8 @@
 setlocal
 chcp 65001 >nul
 set "PYTHONUTF8=1"
-set "APP="
-for %%F in ("%~dp0*.py") do (
-    if defined APP goto source_error
-    if exist "%%~fF" set "APP=%%~fF"
-)
-if not defined APP goto source_error
+set "APP=%~dp0control_station.py"
+if not exist "%APP%" goto source_error
 
 set "LOCAL_PYTHON=%LOCALAPPDATA%\Programs\Python\Python314\python.exe"
 if exist "%LOCAL_PYTHON%" (
@@ -36,7 +32,7 @@ echo Startup failed. See the error above.
 goto failed
 
 :source_error
-echo Keep this launcher and the single console Python file in the same folder.
+echo Keep launch.cmd and control_station.py in the same folder.
 
 :failed
 pause

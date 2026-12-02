@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 
 project = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
-spec = spec_from_file_location('console', project / '航行器运动控制上位机.py')
+spec = spec_from_file_location('console', project / 'control_station.py')
 console = module_from_spec(spec)
 spec.loader.exec_module(console)
 
@@ -28,7 +28,10 @@ def wait_for(condition, timeout=7.):
 
 app = QApplication([])
 app.setFont(QFont('Microsoft YaHei UI', 10))
+assert console.STL_PATH == project.resolve() / 'assets' / 'vehicle.stl'
+assert console.SEABED_PATH == project.resolve() / 'assets' / 'seabed.glb'
 window = console.MainWindow()
+assert window.triangle_count == 286_670
 window.show()
 assert QTest.qWaitForWindowExposed(window)
 view = window.scene.view
@@ -197,7 +200,7 @@ assert window.replay_sample is None and window.state_heading.text() == '实时�
 np.testing.assert_array_equal(window.motion.position, live_position)
 
 with TemporaryDirectory() as directory:
-    filename = Path(directory) / '航迹.csv'
+    filename = Path(directory) / 'track.csv'
     with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(filename), '')):
         QTest.mouseClick(window.track_export, click)
     loaded = console.read_track_csv(filename)
@@ -256,7 +259,7 @@ assert not window.speed_slider.isEnabled()
 assert '悬停调整中' in window.status['当前动作'].text()
 wait_for(lambda: '$ACK,HOVER,OK' in window.log.toPlainText())
 if len(sys.argv) > 2:
-    filename = Path(sys.argv[2]).with_name('审核-悬停调整中.png')
+    filename = Path(sys.argv[2]).with_name('hover-transition.png')
     assert window.screen().grabWindow(int(window.winId())).save(str(filename))
 wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 38%')
 np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .20 / .53)
@@ -270,7 +273,7 @@ np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
 np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .50 / .53)
 np.testing.assert_allclose(window.motion.attitude[1], 90., atol=.12)
 if len(sys.argv) > 2:
-    filename = Path(sys.argv[2]).with_name('审核-悬停.png')
+    filename = Path(sys.argv[2]).with_name('hover-steady.png')
     assert window.screen().grabWindow(int(window.winId())).save(str(filename))
 slider.setValue(0)
 wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 0%')
@@ -284,7 +287,7 @@ assert not window.hover_button.isChecked() and window.motion.code == 'STOP'
 
 QTest.mouseClick(window.track_record, click)
 with TemporaryDirectory() as directory:
-    filename = Path(directory) / '带水流的航迹.csv'
+    filename = Path(directory) / 'current-track.csv'
     with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(filename), '')):
         QTest.mouseClick(window.track_export, click)
     samples = console.read_track_csv(filename)
@@ -323,7 +326,7 @@ wait_for(lambda: window.motion.position[0] > .12)
 assert lower.GetVisibility() and window.status['航行边界'].text() == '高度边界'
 assert lower.GetBounds() == bounds and window.motion.position[2] == floor
 if len(sys.argv) > 2:
-    filename = Path(sys.argv[2]).with_name('审核-下潜限位.png')
+    filename = Path(sys.argv[2]).with_name('dive-limit.png')
     assert window.screen().grabWindow(int(window.winId())).save(str(filename))
 QTest.keyRelease(view, Qt.Key.Key_F)
 QTest.keyPress(view, Qt.Key.Key_R)

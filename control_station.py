@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """小海龙运动控制上位机。
 
-一键启动：双击同目录的「一键启动上位机.cmd」，缺少依赖时会安装到项目目录。
-运行程序：python 航行器运动控制上位机.py
-指定模型：python 航行器运动控制上位机.py --stl "D:\\模型\\小海龙.stl"
+一键启动：双击同目录的 launch.cmd，缺少依赖时会安装到项目目录。
+运行程序：python control_station.py
+指定模型：python control_station.py --stl "D:\\models\\vehicle.stl"
 使用方法：按住 W/S 前后，A/D 转向，R 或空格上浮，F 或 Shift 下潜。
           各轴可同时操控，松开停止对应动作。Esc 停机，Home 回起点。
           调节速度条后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
@@ -30,10 +30,11 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 
 
+APP_DIR = Path(__file__).resolve().parent
+
+
 def prepare_dependencies(install):
-    app_dir = Path(__file__).resolve().parent
-    work = app_dir.parent / 'work'
-    cache_root = work if app_dir.name == 'outputs' and work.is_dir() else app_dir / '.runtime'
+    cache_root = APP_DIR / '.runtime'
     runtime = cache_root / f'deps-{sys.implementation.cache_tag}-{get_platform()}'
     modules = ('PySide6', 'pyvista', 'pyvistaqt', 'numpy', 'vtkmodules')
 
@@ -43,15 +44,14 @@ def prepare_dependencies(install):
     if all(find_spec(module) is not None for module in modules):
         return
     if not install:
-        raise SystemExit('缺少上位机依赖。请双击「一键启动上位机.cmd」完成安装。')
+        raise SystemExit('缺少上位机依赖。请双击 launch.cmd 完成安装。')
 
     cache_root.mkdir(exist_ok=True)
     print('正在安装上位机依赖，首次启动需要联网。', flush=True)
     with TemporaryDirectory(prefix='install-', dir=cache_root) as temporary:
         target = Path(temporary) / 'deps'
         command = [sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
-                   '--only-binary=:all:', '--target', str(target), 'PySide6==6.11.2',
-                   'pyvista==0.49.3', 'pyvistaqt==0.14.1', 'vtk==9.7.2', 'numpy>=2.2.6,<2.5']
+                   '--only-binary=:all:', '--target', str(target), '-r', str(APP_DIR / 'requirements.txt')]
         try:
             subprocess.run(command, check=True)
             # 先装进临时目录，成功后一次移动，重试时不会误用安装到一半的文件。
@@ -91,8 +91,8 @@ from vtkmodules.vtkRenderingCore import vtkActor, vtkAssembly, vtkPolyDataMapper
 
 
 # ─── 配置常量 ────────────────────────────────────────────────────────
-STL_PATH = Path(r'D:\大学\extra pro max++\001鱼组\001航行器\2026小海龙\sw模型\小海龙.stl')
-SEABED_PATH = Path(__file__).resolve().parent / 'assets' / 'seabed.glb'
+STL_PATH = APP_DIR / 'assets' / 'vehicle.stl'
+SEABED_PATH = APP_DIR / 'assets' / 'seabed.glb'
 MODEL_FORWARD = (0, 0, 1)
 MODEL_UP = (0, 1, 0)
 WINDOW_TITLE = '航行器运动控制上位机'
@@ -1762,8 +1762,7 @@ def main():
     parser = argparse.ArgumentParser(description=WINDOW_TITLE)
     parser.add_argument('--stl', type=Path, metavar='模型路径', help='指定小海龙 STL 文件')
     argument = parser.parse_args()
-    nearby_stl = Path(__file__).resolve().with_name('小海龙.stl')
-    model_path = argument.stl or (nearby_stl if nearby_stl.is_file() else STL_PATH)
+    model_path = argument.stl or STL_PATH
     app = QApplication([sys.argv[0]])
     app.setFont(QFont('Microsoft YaHei UI', 10))
     try:

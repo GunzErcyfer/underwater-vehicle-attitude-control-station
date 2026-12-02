@@ -12,21 +12,21 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 | [v0.2](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.2) | 实时 3D 海底、一键启动、海底与网格切换 |
 | [v0.1](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.1) | 网格版、左右移动、升降推力与六桨受力箭头 |
 
-在发布页选择对应版本下载 Source code (zip)。版本差异和早期开发提交见 [CHANGELOG.md](CHANGELOG.md)。
+当前代码可从仓库的 `main` 分支下载。早期版本的差异见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 启动
 
-在 Windows 上安装 Python 3.10 或更高版本，把 `小海龙.stl` 放在程序旁边，再双击 `一键启动上位机.cmd`。本机缺少依赖时，启动器会先下载到项目的 `.runtime` 目录。完成首次启动后，也可从 VS Code 直接运行 Python 文件。
+在 Windows 上安装 64 位 Python，推荐已验证的 3.14，然后双击 [launch.cmd](launch.cmd)。首次启动会按 [requirements.txt](requirements.txt) 将缺少的依赖安装到项目的 `.runtime` 目录。之后可从 VS Code 直接运行 [control_station.py](control_station.py)。
 
-模型在其他目录时，从 PowerShell 指定本机路径。
+仓库自带艇体和海底。启动器可以从任意工作目录运行。调试其他艇体模型时，可从 PowerShell 指定路径。
 
 ```powershell
-& '.\一键启动上位机.cmd' --stl 'D:\模型\小海龙.stl'
+& '.\launch.cmd' --stl 'D:\models\vehicle.stl'
 ```
 
 默认速度为 60%。
 
-启动后默认显示海底，点击右下角「海底」在海底与网格之间切换。请把 `assets/seabed.glb` 和程序保持在同一套目录结构中。小海龙艇体 STL 由本机提供。
+启动后默认显示海底，点击右下角「海底」可在海底与网格之间切换。
 
 | 快捷键 | 动作 |
 |---|---|
@@ -53,14 +53,32 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 2. 点击「结束记录」，再点「回放」，也可以拖动时间轴或从「航迹事件」跳到触限或回起点的时刻。回放期间暂停实时操控，点「返回实时」恢复进入回放前的航行状态。
 3. 点击「导出 CSV」保存记录，之后可用「打开 CSV」载入并再次回放。CSV 包含时间、指令、速度设定、相对位置、姿态、航速分量、六桨转速、事件、水流设定与空气墙接触面。位置以艇长计，角度以度计。v0.5 的 CSV 可以继续打开，旧航迹的水流按零流速回放。
 
-## 运行截图
+## 当前界面
 
-[航迹记录与回放](screenshots/16%20航迹记录与回放.png) · [水下近景](screenshots/13%20完整水下场景.png) · [航行与受力箭头](screenshots/14%20完整海底航行.png) · [固定全景](screenshots/15%20完整海底全景.png)
+![小海龙上位机](docs/preview.png)
 
-![航迹记录与回放](screenshots/16%20航迹记录与回放.png)
+## 模型与六桨配置
 
-## 桨位和验证
+- [艇体 STL](assets/vehicle.stl) 来自小海龙 SolidWorks 总装的网格导出，含 286,670 个三角面。
+- [海底 GLB](assets/seabed.glb) 来自 Blender 海底工程的导出，含地形、道具和内嵌贴图。
 
-使用提示词原始六桨坐标。实际 STL 截面显示 #2、#3、#4、#5 桨心偏向艇体中心线，部分桨叶可能与内壁相交。参见[六桨定位检查](screenshots/六桨定位检查.png)。STL 文件在本机通过 `--stl` 读取。
+桨位使用归一化艇长为单位，+X 指向艇首，+Y 指向左舷，+Z 向上。六桨半径均为 0.035 艇长。
 
-Windows 本机已验证一键启动、组合操控、逐轴停止、四个水平边界和上下限位。v0.4 的海底模式在画面稳定后实测 61.2–64.5 fps。
+| 编号 | 站位 | 桨心 (x, y, z) | 桨轴 (x, y, z) |
+|---|---|---|---|
+| 1 | 尾段右舷 | (−0.286, −0.165, 0.045) | (0.695, 0, 0.719) |
+| 2 | 尾段左舷 | (−0.286, 0.165, 0.045) | (0.695, 0, 0.719) |
+| 3 | 中段右舷 | (0.010, −0.146, 0.050) | (1, 0, 0) |
+| 4 | 中段左舷 | (0.010, 0.146, 0.050) | (1, 0, 0) |
+| 5 | 首段右舷 | (0.286, −0.165, 0.045) | (0.695, 0, −0.719) |
+| 6 | 首段左舷 | (0.286, 0.165, 0.045) | (0.695, 0, −0.719) |
+
+艇体截面显示第 2、3、4、5 桨的桨心偏向中心线，部分桨叶可能与导管内壁相交。详见 [六桨定位检查](docs/rotor-placement.png)。
+
+## 本机验证
+
+完成首次启动后，在项目根目录执行回归脚本。脚本覆盖内置模型加载、组合操控、限位、水流、悬停、航迹回放和 CSV 兼容。
+
+```powershell
+python .\tests\verify_station.py
+```

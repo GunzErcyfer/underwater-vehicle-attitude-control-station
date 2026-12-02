@@ -3,5 +3,7 @@ __pycache__/
 .venv/
 venv/
 .runtime/
+dist/
 *.stl
 *.STL
+!/assets/vehicle.stl
