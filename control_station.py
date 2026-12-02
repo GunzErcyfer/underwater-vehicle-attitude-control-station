@@ -591,8 +591,12 @@ class Scene:
         camera_height = .71 if self.seabed_enabled else 1.
         eye_offset = np.array((1.3, -2., camera_height))
         self.follow_distance = float(np.linalg.norm(eye_offset))
-        self.follow_camera = True
+        self.camera_mode = 'follow'
         self.camera_anchor = HOME_POSITION.copy()
+        self.chase_anchor = HOME_POSITION.copy()
+        self.chase_yaw = 0.
+        self.chase_view_angle = 42.
+        self.orbit_pose = None
         target = HOME_POSITION + np.array((0., 0., -.09))
         self.view.camera_position = [target + eye_offset, target, (0., 0., 1.)]
         self.view.enable_parallel_projection()
@@ -777,29 +781,68 @@ class Scene:
 
     def fit_viewport(self):
         size = self.view.size()
-        if size == self.viewport_size or size.width() <= 0:
+        if self.camera_mode == 'chase' or size == self.viewport_size or size.width() <= 0:
             return
         # 在窄窗口给水平运动留余量，保持用户通过滚轮选定的相对缩放比例。
         aspect = size.height() / size.width()
         # 固定全景取景由活动范围驱动，边界调整后仍能同时看到航行器和场景参照物。
-        fitted_scale = (max(.70 if self.seabed_enabled else .55, .68 * aspect) if self.follow_camera
+        fitted_scale = (max(.70 if self.seabed_enabled else .55, .68 * aspect) if self.camera_mode == 'follow'
                         else self.fixed_view_span * max(.56, aspect))
         self.view.camera.parallel_scale *= fitted_scale / self.base_scale
         self.base_scale, self.viewport_size = fitted_scale, size
 
-    def set_camera_follow(self, enabled, position):
-        self.follow_camera = enabled
+    def set_camera_mode(self, mode, motion):
+        if mode == self.camera_mode:
+            return
+        camera = self.view.camera
+        self.camera_mode = mode
+        if mode == 'chase':
+            self.orbit_pose = (camera.position, camera.focal_point, camera.up)
+            camera.parallel_projection = False
+            camera.view_angle = self.chase_view_angle
+            camera.up = (0., 0., 1.)
+            self.recenter_chase(motion)
+            self.set_water_focus()
+            self.view.setToolTip('第三人称跟随艇尾，滚轮缩放')
+            return
+        if self.orbit_pose is not None:
+            camera.SetPosition(self.orbit_pose[0])
+            camera.SetFocalPoint(self.orbit_pose[1])
+            camera.up = self.orbit_pose[2]
+            camera.parallel_projection = True
+            self.orbit_pose = None
+        self.view.setToolTip('拖动旋转，滚轮缩放，中键拖动平移')
         self.viewport_size = None
         self.fit_viewport()
-        self.pan_camera(position if enabled else HOME_POSITION)
+        follow = mode == 'follow'
+        self.pan_camera(motion.position if follow else HOME_POSITION)
         # 正交全景拉远相机时构图不变，并为扩大后视野中的近处海床留出深度。
-        camera = self.view.camera
         focus = np.asarray(camera.focal_point)
         direction = unit(np.asarray(camera.position) - focus)
-        distance = self.follow_distance if enabled else self.follow_distance + 2. * self.fixed_view_span
+        distance = self.follow_distance if follow else self.follow_distance + 2. * self.fixed_view_span
         camera.position = focus + direction * distance
         self.set_water_focus()
         self.view.reset_camera_clipping_range()
+
+    def recenter_chase(self, motion):
+        if self.camera_mode == 'chase':
+            self.update_chase_camera(motion.position, motion.attitude[1], 1.)
+
+    def update_chase_camera(self, position, yaw, blend):
+        self.chase_anchor += (position - self.chase_anchor) * blend
+        # 走最短角度，跨过 ±180° 时镜头仍连续转动。
+        turn = (yaw - self.chase_yaw + 180.) % 360. - 180.
+        self.chase_yaw = (self.chase_yaw + turn * blend + 180.) % 360. - 180.
+        forward = current_velocity(1., -self.chase_yaw)
+        side = np.array((forward[1], -forward[0], 0.))
+        camera = self.view.camera
+        camera.SetPosition(self.chase_anchor - 1.25 * forward + .20 * side + (0., 0., .72))
+        camera.SetFocalPoint(self.chase_anchor + .28 * forward)
+        camera.SetClippingRange(.05, 24.)
+
+    def zoom_chase_camera(self, wheel_delta):
+        self.chase_view_angle = float(np.clip(self.chase_view_angle * 1.10 ** (-wheel_delta / 120.), 28., 62.))
+        self.view.camera.view_angle = self.chase_view_angle
 
     def pan_camera(self, position):
         offset = position - self.camera_anchor
@@ -859,10 +902,12 @@ class Scene:
             for face, actor in self.wall_actors.items():
                 actor.SetVisibility(face in motion.walls)
             self.visible_walls = motion.walls
-        if self.follow_camera:
+        pitch, yaw, roll = motion.attitude
+        if self.camera_mode == 'chase':
+            self.update_chase_camera(motion.position, yaw, -math.expm1(-dt / .24))
+        elif self.camera_mode == 'follow':
             blend = -math.expm1(-dt / .30)
             self.pan_camera(self.camera_anchor + (motion.position - self.camera_anchor) * blend)
-        pitch, yaw, roll = motion.attitude
         attitude = attitude_matrix(pitch, yaw, roll)
         hull_pose = transform(attitude, motion.position)
         self.hull.user_matrix = hull_pose
@@ -986,10 +1031,12 @@ QFrame#trackPanel, QFrame#currentBar { background: #152630; border-top: 1px soli
 QFrame#trackPanel QLabel, QFrame#currentBar QLabel { background: transparent; }
 QLabel#currentOverlay { background: #152630; color: white; border: 1px solid #4d6772;
                         border-radius: 6px; padding: 4px 8px; }
-QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox { background: #223742; border: 1px solid #3b525e;
+QFrame#sceneStatus QComboBox, QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox {
+                             background: #223742; border: 1px solid #3b525e;
                              border-radius: 6px; padding: 0 8px; min-height: 24px; }
-QFrame#trackPanel QComboBox:focus, QFrame#currentBar QAbstractSpinBox:focus { border-color: #b1eefa; }
-QPushButton#seabedToggle, QPushButton#followToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
+QFrame#sceneStatus QComboBox:focus, QFrame#trackPanel QComboBox:focus,
+QFrame#currentBar QAbstractSpinBox:focus { border-color: #b1eefa; }
+QPushButton#seabedToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
     min-height: 22px; max-height: 24px; padding: 0 8px;
 }
 QPushButton#seabedToggle:disabled, QFrame#trackPanel QPushButton:disabled,
@@ -1415,6 +1462,7 @@ class MainWindow(QMainWindow):
             return
         self.play_origin = None
         self.show_track_sample(ms)
+        self.scene.recenter_chase(self.display_motion)
         self.update_track_controls()
         self.update_readouts()
 
@@ -1442,6 +1490,7 @@ class MainWindow(QMainWindow):
             if self.replay_sample is None or ms >= self.track[-1].ms:
                 ms = 0
             self.show_track_sample(ms)
+            self.scene.recenter_chase(self.display_motion)
             self.play_origin = perf_counter() - ms / 1000.
         self.update_track_controls()
         self.update_readouts()
@@ -1449,6 +1498,7 @@ class MainWindow(QMainWindow):
     def stop_playback(self):
         self.replay_sample = None
         self.play_origin = None
+        self.scene.recenter_chase(self.motion)
         self.show_current_settings(self.motion)
         self.set_track_time(0)
         self.update_track_controls()
@@ -1519,14 +1569,15 @@ class MainWindow(QMainWindow):
         legend.setToolTip('箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
         row.addWidget(legend)
         row.addStretch(1)
-        follow = QPushButton('跟随')
-        follow.setObjectName('followToggle')
-        follow.setAccessibleName('切换跟随与固定观察')
-        follow.setToolTip('打开时相机跟随航行器，关闭时固定相机观察场景内的位移')
-        follow.setCheckable(True)
-        follow.setChecked(self.scene.follow_camera)
-        follow.toggled.connect(lambda enabled: self.scene.set_camera_follow(enabled, self.display_motion.position))
-        row.addWidget(follow)
+        self.camera_selector = QComboBox()
+        self.camera_selector.setAccessibleName('相机视角')
+        self.camera_selector.setToolTip('选择位置跟随、艇尾第三人称或固定全景')
+        for title, camera_mode in (('位置跟随', 'follow'), ('第三人称', 'chase'), ('固定全景', 'fixed')):
+            self.camera_selector.addItem(title, camera_mode)
+        self.camera_selector.currentIndexChanged.connect(
+            lambda index: self.scene.set_camera_mode(self.camera_selector.itemData(index), self.display_motion)
+        )
+        row.addWidget(self.camera_selector)
         mode = QPushButton('海底')
         mode.setObjectName('seabedToggle')
         mode.setAccessibleName('切换海底场景与网格')
@@ -1544,6 +1595,7 @@ class MainWindow(QMainWindow):
             return
         self.stop_controls()
         self.motion.reset_navigation()
+        self.scene.recenter_chase(self.motion)
         self.capture_track_sample(perf_counter(), force=True, event='HOME')
         self.update_readouts()
 
@@ -1589,6 +1641,13 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        if watched is self.scene.view and self.scene.camera_mode == 'chase':
+            if kind == QEvent.Type.Wheel:
+                self.scene.zoom_chase_camera(event.angleDelta().y())
+                return True
+            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                        QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove):
+                return True
         if watched is self:
             if kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowDeactivate and self.motion.code != 'HOVER'):
                 self.stop_controls()

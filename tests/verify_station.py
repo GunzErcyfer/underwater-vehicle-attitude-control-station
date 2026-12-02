@@ -13,8 +13,8 @@ console = module_from_spec(spec)
 spec.loader.exec_module(console)
 
 import numpy as np
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QFont, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
 
@@ -132,6 +132,27 @@ for water_speed in (0., .20, .50):
         motion.advance(.02)
     np.testing.assert_array_equal(motion.position, settled)
 
+camera_selector = window.camera_selector
+assert camera_selector.currentData() == 'follow' and scene.view.camera.parallel_projection
+camera_selector.setCurrentIndex(camera_selector.findData('chase'))
+assert scene.camera_mode == 'chase' and not scene.view.camera.parallel_projection
+start_eye = np.asarray(scene.view.camera.position)
+start_angle = scene.view.camera.view_angle
+QApplication.sendEvent(view, QWheelEvent(
+    QPointF(20, 20), QPointF(view.mapToGlobal(QPoint(20, 20))), QPoint(), QPoint(0, 120),
+    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+))
+assert scene.view.camera.view_angle < start_angle
+QApplication.sendEvent(view, QWheelEvent(
+    QPointF(20, 20), QPointF(view.mapToGlobal(QPoint(20, 20))), QPoint(), QPoint(0, -120),
+    Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+))
+np.testing.assert_allclose(scene.view.camera.view_angle, start_angle)
+scene.chase_yaw = 179.
+scene.update_chase_camera(window.motion.position, -179., .5)
+assert abs(scene.chase_yaw) == 180.
+scene.recenter_chase(window.motion)
+
 QTest.mouseClick(window.track_record, click)
 assert window.track_start is not None and window.track[0].ms == 0
 window.speed_slider.setValue(100)
@@ -142,6 +163,16 @@ wait_for(lambda: window.motion.position[0] > .11 and window.motion.yaw < -8.)
 QTest.keyRelease(view, Qt.Key.Key_A)
 QTest.keyRelease(view, Qt.Key.Key_W)
 assert window.motion.code == 'STOP'
+wait_for(lambda: abs(scene.chase_yaw - window.motion.attitude[1]) < 2.)
+eye = np.asarray(scene.view.camera.position)
+propulsion_heading = console.current_velocity(1., -window.motion.attitude[1])
+assert not np.allclose(eye, start_eye)
+assert np.dot(eye - window.motion.position, propulsion_heading) < -1.
+assert eye[2] > window.motion.position[2] + .5
+if len(sys.argv) > 2:
+    filename = Path(sys.argv[2]).with_name('third-person.png')
+    QTest.qWait(100)
+    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
 assert any(sample.code == 'FWD+TURN_L' for sample in window.track)
 assert scene.track_line.GetNumberOfLines() > 2
 line_count = scene.track_line.GetNumberOfLines()
@@ -170,6 +201,10 @@ assert window.state_heading.text() == '回放状态'
 current_ms = window.track_slider.value()
 QTest.qWait(180)
 assert window.track_slider.value() == current_ms
+turn_sample = next(sample for sample in window.track if sample.attitude[1] < -5.)
+window.track_slider.setValue(turn_sample.ms)
+np.testing.assert_allclose(scene.chase_anchor, turn_sample.position)
+np.testing.assert_allclose(scene.chase_yaw, turn_sample.attitude[1])
 window.track_slider.setValue(end_ms - 120)
 QTest.mouseClick(window.track_play, click)
 wait_for(lambda: window.play_origin is None and window.track_slider.value() == end_ms)
@@ -182,15 +217,14 @@ QTest.keyClick(view, Qt.Key.Key_Home)
 np.testing.assert_array_equal(window.motion.position, live_position)
 assert [line for line in window.log.toPlainText().splitlines() if line.startswith('TX  ')] == tx_before
 
-follow = window.findChild(QPushButton, 'followToggle')
-QTest.mouseClick(follow, click)
-assert not scene.follow_camera
+camera_selector.setCurrentIndex(camera_selector.findData('fixed'))
+assert scene.camera_mode == 'fixed' and scene.view.camera.parallel_projection
 QTest.qWait(250)
 window.resize(920, 690)
 QTest.qWait(180)
 assert window.size().toTuple() == (920, 690) and window.log.height() >= 48
 for button in (window.track_slider, window.track_events, window.track_export, window.track_live,
-               slider, window.current_heading, window.minimap, window.hover_button):
+               slider, window.current_heading, window.minimap, window.hover_button, camera_selector):
     area = button.geometry()
     assert button.isVisible() and button.parentWidget().rect().contains(area), (
         button.objectName(), button.accessibleName(), area, button.parentWidget().rect(),
@@ -309,7 +343,8 @@ with TemporaryDirectory() as directory:
     np.testing.assert_array_equal(window.motion.position, live_position)
 
 QTest.mouseClick(window.home_button, click)
-QTest.mouseClick(follow, click)
+camera_selector.setCurrentIndex(camera_selector.findData('follow'))
+assert scene.camera_mode == 'follow' and scene.view.camera.parallel_projection
 QTest.keyPress(view, Qt.Key.Key_F)
 wait_for(lambda: scene.visible_walls == ('-Z',))
 lower = scene.wall_actors['-Z']
@@ -341,4 +376,4 @@ assert window.frame_timer.isActive()
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
     window.close()
 assert not window.frame_timer.isActive()
-print('悬停及退出、实时推力、扩大后的六面限位、水流、小地图、回放、新旧 CSV 和 920×690 布局通过')
+print('第三人称跟随、三种视角切换、悬停、限位、水流、小地图、回放、新旧 CSV 和 920×690 布局通过')
