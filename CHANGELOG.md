@@ -1,5 +1,13 @@
 # 版本记录
 
+## [v0.3](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.3)
+
+- 航行器在静止的海底场景中持续航行，停机后停留在当前位置，支持跟随和固定视角。
+- 前后、转向、升降可同时操控，松开只停止对应轴。A/D 改为左右转向。
+- 空格或 R 上浮，Shift 或 F 下潜，Esc 停机。控制面板单独设有升降区域。
+- 水平活动范围扩大至 X ±1.45、Y ±0.90 个艇长。海底净空用于限制低空通行和下潜。
+- 保留一键启动，新增组合输入与扩大边界的运行截图。
+
 ## [v0.2](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.2)
 
 - 将沙地、岩石、海草和道具接入实时 3D 视窗，`assets/seabed.glb` 随源码发布。

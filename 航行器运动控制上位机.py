@@ -4,13 +4,14 @@
 一键启动：双击同目录的「一键启动上位机.cmd」，缺少依赖时会安装到项目目录。
 运行程序：python 航行器运动控制上位机.py
 指定模型：python 航行器运动控制上位机.py --stl "D:\\模型\\小海龙.stl"
-使用方法：点击或按 W/S、A/D、Q/E、R/F 锁定动作，再按一次或按空格停机。
-          A/D 通过转向、推进、回正完成横移。琥珀色箭头显示各推进器的仿真受力。
+使用方法：按住 W/S 前后，A/D 转向，R 或空格上浮，F 或 Shift 下潜。
+          各轴可同时操控，松开停止对应动作。Esc 停机，Home 回起点。
           调节速度条后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
 场景坐标：+X 指向船头，+Y 指向左舷，+Z 向上。正俯仰抬头，正偏航右偏，正横滚右舷下沉。
 """
 
 import argparse
+from collections import deque
 from importlib import invalidate_caches
 from importlib.util import find_spec
 import math
@@ -69,7 +70,7 @@ if install_dependencies:
 prepare_dependencies(install_dependencies)
 
 import numpy as np
-from PySide6.QtCore import QLocale, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
@@ -79,6 +80,7 @@ from PySide6.QtWidgets import (
 os.environ['QT_API'] = 'pyside6'
 import pyvista as pv
 from pyvistaqt import QtInteractor
+from vtkmodules.util.numpy_support import vtk_to_numpy
 from vtkmodules.vtkRenderingCore import vtkAssembly
 
 
@@ -103,19 +105,24 @@ ROTORS = (
 COMMANDS = {
     'FWD':    ('前进', 'W', (1., 1.),     (1, 0, 0),  -6.,  0.,   0.),
     'BWD':    ('后退', 'S', (-.7, -.7),  (-1, 0, 0),   6.,  0.,   0.),
-    'LEFT':   ('左移', 'A', (0., 0.),    (0, 1, 0),    0.,  0.,   0.),
-    'RIGHT':  ('右移', 'D', (0., 0.),    (0, -1, 0),   0.,  0.,   0.),
-    'TURN_L': ('左转', 'Q', (-.7, .7),   (0, 0, 0),    0.,  0., -35.),
-    'TURN_R': ('右转', 'E', (.7, -.7),   (0, 0, 0),    0.,  0.,  35.),
+    'TURN_L': ('左转', 'A', (-.7, .7),   (0, 0, 0),    0.,  0., -35.),
+    'TURN_R': ('右转', 'D', (.7, -.7),   (0, 0, 0),    0.,  0.,  35.),
     'UP':     ('上浮', 'R', (0., 0.),    (0, 0, 1),    0.,  0.,   0.),
     'DOWN':   ('下潜', 'F', (0., 0.),    (0, 0, -1),   0.,  0.,   0.),
-    'STOP':   ('停止', '空格', (0., 0.), (0, 0, 0),    0.,  0.,   0.),
+    'STOP':   ('停止', 'Esc', (0., 0.), (0, 0, 0),      0.,  0.,   0.),
 }
-LATERAL_COMMANDS = ('LEFT', 'RIGHT')
+ACTION_GROUPS = (('FWD', 'BWD'), ('TURN_L', 'TURN_R'), ('UP', 'DOWN'))
+ACTION_AXIS = {action: axis for axis, group in enumerate(ACTION_GROUPS) for action in group}
+EXTRA_KEYS = {'UP': (Qt.Key.Key_Space, '空格'), 'DOWN': (Qt.Key.Key_Shift, 'Shift')}
+MOTION_KEYS = {ord(settings[1]): code for code, settings in COMMANDS.items() if code != 'STOP'}
+MOTION_KEYS.update({key: action for action, (key, _) in EXTRA_KEYS.items()})
 ROTOR_SIDES = np.array([rotor[3] for rotor in ROTORS])
 HEAVE_RATIOS = .55 * np.sign([rotor[1][2] for rotor in ROTORS])
 RPM_LIMIT = 1500.
-OFFSET_LIMIT = .06
+FLIGHT_MIN = np.array((-1.45, -.90, -.10))
+FLIGHT_MAX = np.array((1.45, .90, .65))
+HOME_POSITION = np.array((0., 0., .225))
+TRAVEL_SPEED = {'FWD': .53, 'BWD': .40, 'UP': .25, 'DOWN': .25}
 THRUST_COLOR = '#ffc46b'
 
 
@@ -229,18 +236,17 @@ def make_rotor(radius):
 
 # ─── 运动状态机 ──────────────────────────────────────────────────────
 class Motion:
-    def __init__(self):
+    def __init__(self, clearance=None):
         self.code, self.speed = 'STOP', 60
-        self.previous_code = self.code
+        self.actions = ()
         self.rpm = np.zeros(len(ROTORS))
-        self.position = np.zeros(3)
-        self.flow = np.zeros(3)
+        self.position = HOME_POSITION.copy()
+        self.velocity = np.zeros(3)
+        self.boundary = ''
+        self.clearance = clearance
         self.pitch = self.yaw = self.roll = self.yaw_rate = 0.
         self.external_attitude = np.zeros(3)
         self.angles = np.array([16., 41., 36., 60., 22., 52.])
-        self.transfer_phase = ''
-        self.transfer_goal = np.zeros(3)
-        self.transfer_departure = self.transfer_course = 0.
 
     @property
     def attitude(self):
@@ -249,88 +255,140 @@ class Motion:
 
     @property
     def effective_speed(self):
-        # 以当前单桨最高绝对转速占额定值的比例表示演示响应速度。
-        return round(100. * float(np.max(np.abs(self.rpm))) / RPM_LIMIT)
+        return float(np.linalg.norm(self.velocity))
 
-    def begin_transfer(self, side, fraction):
-        self.transfer_departure = self.yaw
-        self.yaw_rate = 0.
-        direction = rotation((0, 0, 1), -self.attitude[1]) @ side
-        height = self.position[2]
-        reach = math.sqrt(max(0., OFFSET_LIMIT ** 2 - height ** 2))
-        self.transfer_goal = direction * min(OFFSET_LIMIT * fraction, reach)
-        self.transfer_goal[2] = height
-        vector = self.transfer_goal - self.position
-        if np.linalg.norm(vector) < 1e-5:
-            self.transfer_phase = '到位'
-            return
-        self.transfer_course = -math.degrees(math.atan2(vector[1], vector[0])) - self.external_attitude[1]
-        self.transfer_phase = '转向'
+    def reset_navigation(self):
+        self.set_command('STOP')
+        self.position[:] = HOME_POSITION
+        self.pitch = self.yaw = self.roll = 0.
+        self.boundary = ''
 
-    def advance_transfer(self, dt, fraction):
-        # 轴线的 Y 分量全为零。用差速转到航向、沿现有推力移动，再恢复进入动作时的航向。
-        ratios = np.zeros(len(ROTORS))
-        direction = np.zeros(3)
-        phase = self.transfer_phase
-        if phase in ('转向', '回正'):
-            target = self.transfer_course if phase == '转向' else self.transfer_departure
-            delta = (target - self.yaw + 180.) % 360. - 180.
-            step = (45. + 100. * fraction) * dt
-            if abs(delta) <= step:
-                self.yaw += delta
-                self.transfer_phase = '推进' if phase == '转向' else '到位'
-            else:
-                self.yaw += math.copysign(step, delta)
-                ratios = np.array((.7, -.7))[ROTOR_SIDES] * math.copysign(1., delta)
-        elif phase == '推进':
-            vector = self.transfer_goal - self.position
-            distance = float(np.linalg.norm(vector))
-            step = (.016 + .070 * fraction) * dt
-            if distance <= step:
-                self.position[:] = self.transfer_goal
-                self.transfer_phase = '回正'
-            else:
-                direction = vector / distance
-                self.position += direction * step
-                ratios.fill(1.)
-        return ratios, direction
+    def set_command(self, code):
+        if self.code != code:
+            self.boundary = ''
+        self.code = code
+        self.actions = () if code == 'STOP' else tuple(code.split('+'))
+        surge, turn, heave = (any(action in group for action in self.actions) for group in ACTION_GROUPS)
+        # 只停止已经松开的轴，例如松开 A 后依然保持 W 带来的前进速度。
+        if not surge:
+            self.velocity[:2] = 0.
+        if not turn:
+            self.yaw_rate = 0.
+        if not heave:
+            self.velocity[2] = 0.
+        if code == 'STOP':
+            self.rpm.fill(0.)
+
+    def move(self, target_velocity, dt, blend):
+        self.velocity += (target_velocity - self.velocity) * blend
+        self.velocity[(np.abs(target_velocity) < 1e-8) & (np.abs(self.velocity) < .001)] = 0.
+        proposed = self.position + self.velocity * dt
+        destination = np.clip(proposed, FLIGHT_MIN, FLIGHT_MAX)
+        limited = proposed != destination
+        self.velocity[limited] = 0.
+        boundary = next((name for hit, name in zip(limited, ('X 轴边界', 'Y 轴边界', '高度边界')) if hit), '')
+
+        if self.clearance is not None:
+            floor = self.clearance.at(destination[:2])
+            old_floor = self.clearance.at(self.position[:2])
+            if floor > max(old_floor, self.position[2], destination[2]) + 1e-6:
+                # 不因撞到较高的场景网格替操作者上浮，先停水平运动，留出升高绕行的余地。
+                destination[:2] = self.position[:2]
+                self.velocity[:2] = 0.
+                floor = old_floor
+                boundary = '海底净空限制'
+            if destination[2] < floor:
+                destination[2] = floor
+                self.velocity[2] = max(0., self.velocity[2])
+                boundary = '海底净空限制'
+
+        self.position[:] = destination
+        if boundary:
+            self.boundary = boundary
 
     def advance(self, dt):
-        _, _, thrust, direction, pitch, roll, yaw_rate = COMMANDS[self.code]
+        if not self.actions:
+            return
+        ratios = np.zeros(len(ROTORS))
+        local_velocity = np.zeros(3)
+        pitch = roll = yaw_rate = 0.
+        for action in self.actions:
+            _, _, thrust, direction, pitch_angle, roll_angle, turn_rate = COMMANDS[action]
+            local_velocity += np.asarray(direction) * TRAVEL_SPEED.get(action, 0.)
+            ratios += HEAVE_RATIOS * direction[2] if direction[2] else np.asarray(thrust)[ROTOR_SIDES]
+            pitch += pitch_angle
+            roll += roll_angle
+            yaw_rate += turn_rate
+
+        # 不同轴叠加到同一只推进器时，保留合成比例并统一限制峰值转速。
         fraction = self.speed / 100.
-        lateral = self.code in LATERAL_COMMANDS
-        if self.code != self.previous_code:
-            self.previous_code = self.code
-            self.transfer_phase = ''
-            if lateral:
-                self.begin_transfer(direction, fraction)
-        tau = .50 if self.code == 'STOP' else .35
-        blend = -math.expm1(-dt / tau)
+        fraction /= max(1., float(np.max(np.abs(ratios))) * fraction)
+        blend = -math.expm1(-dt / .34)
         self.pitch += (pitch * fraction - self.pitch) * blend
         self.roll += (roll * fraction - self.roll) * blend
-        if lateral:
-            ratios, world_direction = self.advance_transfer(dt, fraction)
-        else:
-            self.yaw_rate += (yaw_rate * fraction - self.yaw_rate) * blend
-            self.yaw += self.yaw_rate * dt
-            world_direction = rotation((0, 0, 1), -self.attitude[1]) @ direction
-            self.position += (world_direction * (OFFSET_LIMIT * fraction) - self.position) * blend
-            ratios = HEAVE_RATIOS * direction[2] if direction[2] else np.array(thrust)[ROTOR_SIDES]
-        self.yaw = (self.yaw + 180.) % 360. - 180.
+        self.yaw_rate += (yaw_rate * fraction - self.yaw_rate) * blend
+        self.yaw = (self.yaw + self.yaw_rate * dt + 180.) % 360. - 180.
+        target_velocity = rotation((0, 0, 1), -self.attitude[1]) @ local_velocity * fraction
+        self.move(target_velocity, dt, blend)
         self.rpm += (ratios * (RPM_LIMIT * fraction) - self.rpm) * blend
-        self.flow += (world_direction * fraction - self.flow) * blend
         for i, (_, _, _, _, sign) in enumerate(ROTORS):
             self.angles[i] = (self.angles[i] + self.rpm[i] * sign / 60. * 360. * dt * .15) % 360.
         self.rpm[(ratios == 0) & (np.abs(self.rpm) < .5)] = 0.
-        if self.code == 'STOP':
-            # 指示归零后清掉指数衰减的残值，使艇体和桨叶确实停住。
-            self.position[np.abs(self.position) < 1e-4] = 0.
-            self.flow[np.abs(self.flow) < .001] = 0.
-            if abs(self.yaw_rate) < .02:
-                self.yaw_rate = 0.
 
 
 # ─── 3D 场景 ─────────────────────────────────────────────────────────
+class FlightClearance:
+    """从静态海底网格建立保守的净空表。运行时只查询一个单元。"""
+
+    def __init__(self, actors, scene_transform, hull):
+        self.cell = .045
+        self.origin = FLIGHT_MIN[:2].copy()
+        size = np.ceil((FLIGHT_MAX[:2] - self.origin) / self.cell).astype(int) + 1
+        radius = float(np.linalg.norm(hull.points[:, :2], axis=1).max()) + .045
+        padding = math.ceil(radius / self.cell) + 2
+        origin = self.origin - padding * self.cell
+        ground = np.full(tuple(size + 2 * padding), -np.inf, dtype=np.float32)
+
+        for actor in actors:
+            mesh = actor.GetMapper().GetInput()
+            polys = pv.wrap(mesh)
+            if not polys.is_all_triangles:
+                polys = polys.triangulate()
+            faces = polys.faces.reshape(-1, 4)[:, 1:]
+            if not len(faces):
+                continue
+            vtk_matrix = actor.GetMatrix()
+            matrix = scene_transform @ np.array([[vtk_matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
+            vertices = vtk_to_numpy(polys.GetPoints().GetData()) @ matrix[:3, :3].T + matrix[:3, 3]
+            triangles = vertices[faces]
+            low, high = triangles.min(axis=1), triangles.max(axis=1)
+            start = np.floor((low[:, :2] - origin) / self.cell).astype(int)
+            end = np.floor((high[:, :2] - origin) / self.cell).astype(int)
+            for first, last, top in zip(start, end, high[:, 2]):
+                x0, y0 = np.maximum(first, 0)
+                x1, y1 = np.minimum(last, np.asarray(ground.shape) - 1)
+                if x1 >= x0 and y1 >= y0:
+                    # 用三角面的最高点填入其投影包围盒，边缘单元也留出足够余量。
+                    region = ground[x0:x1 + 1, y0:y1 + 1]
+                    np.maximum(region, top, out=region)
+
+        self.floor = np.full(tuple(size), -np.inf, dtype=np.float32)
+        for dx in range(-padding + 1, padding):
+            for dy in range(-padding + 1, padding):
+                if math.hypot(dx, dy) * self.cell <= radius + self.cell * math.sqrt(2.):
+                    x, y = padding + dx, padding + dy
+                    region = ground[x:x + size[0], y:y + size[1]]
+                    np.maximum(self.floor, region, out=self.floor)
+        # 船底深度之外，预留前进低头角度和一些视觉间隙。
+        margin = -float(hull.bounds.z_min) + .073
+        self.floor = np.maximum(FLIGHT_MIN[2], self.floor + margin)
+
+    def at(self, xy):
+        index = np.floor((xy - self.origin) / self.cell).astype(int)
+        index = np.clip(index, 0, np.asarray(self.floor.shape) - 1)
+        return float(self.floor[tuple(index)])
+
+
 def line_mesh(segments):
     count = len(segments)
     lines = np.full((count, 3), 2, dtype=np.int64)
@@ -348,8 +406,12 @@ class Scene:
         self.view.disable_depth_peeling()
         self.view.render_window.SetMultiSamples(0)
         self.view.render_window.SetUseSRGBColorSpace(True)
-        self.floor = float(hull.bounds.z_min)
+        self.flight_xy = np.maximum(np.abs(FLIGHT_MIN[:2]), np.abs(FLIGHT_MAX[:2]))
+        hull_radius = float(np.linalg.norm(hull.points[:, :2], axis=1).max())
+        self.fixed_view_span = float(np.linalg.norm(self.flight_xy)) + hull_radius + .09
+        self.floor = float(hull.bounds.z_min) + FLIGHT_MIN[2] - .055
         self.seabed = None
+        self.clearance = None
         self.seabed_enabled = False
         self.seabed_error = '海底场景资产未加载'
         self.add_lights()
@@ -378,8 +440,10 @@ class Scene:
             self.thrust_arrows.append(arrow)
 
         rng = np.random.default_rng(62026)
-        self.stream_min = np.array((-.91, -.68, self.floor + .012))
-        self.stream_range = np.array((1.82, 1.36, .47))
+        stream_edge = self.flight_xy + .66
+        self.stream_min = np.array((-stream_edge[0], -stream_edge[1], self.floor + .012))
+        self.stream_range = np.array((2. * stream_edge[0], 2. * stream_edge[1],
+                                      FLIGHT_MAX[2] + .24 - self.stream_min[2]))
         self.stream = rng.uniform(self.stream_min, self.stream_min + self.stream_range, (140, 3))
         self.flow_mesh = line_mesh(np.repeat(self.stream[:, None, :], 2, axis=1))
         self.flow_actor = self.view.add_mesh(self.flow_mesh, opacity=.25, color='#77afbb',
@@ -387,17 +451,22 @@ class Scene:
         self.flow_actor.SetVisibility(False)
 
         if SEABED_PATH.is_file():
-            self.load_seabed(SEABED_PATH)
+            self.load_seabed(SEABED_PATH, hull)
 
         camera_height = .71 if self.seabed_enabled else 1.
-        self.view.camera_position = [(1.3, -2., camera_height), (0., 0., -.018), (0., 0., 1.)]
+        eye_offset = np.array((1.3, -2., camera_height))
+        self.follow_distance = float(np.linalg.norm(eye_offset))
+        self.follow_camera = True
+        self.camera_anchor = HOME_POSITION.copy()
+        target = HOME_POSITION + np.array((0., 0., -.06))
+        self.view.camera_position = [target + eye_offset, target, (0., 0., 1.)]
         self.view.enable_parallel_projection()
         self.base_scale = .46
         self.viewport_size = None
         self.view.camera.parallel_scale = self.base_scale
         self.view.reset_camera_clipping_range()
 
-    def load_seabed(self, path):
+    def load_seabed(self, path, hull):
         renderer = self.view.renderer
         prior = {actor.GetAddressAsString('') for actor in renderer.GetActors()}
         self.view.import_gltf(path, set_camera=False)
@@ -408,19 +477,53 @@ class Scene:
 
         # glTF 使用 Y 轴朝上，原窗口使用 Z 轴朝上。整体旋转保留各个网格的原始相对位置。
         self.seabed = vtkAssembly()
+        world = transform(rotation((1, 0, 0), 90.), (0, 0, 0))
+        self.clearance = FlightClearance(actors, world, hull)
         for actor in actors:
             renderer.RemoveActor(actor)
             self.seabed.AddPart(actor)
         self.seabed.RotateX(90.)
         self.seabed.PickableOff()
         renderer.AddActor(self.seabed)
+        self.seabed_extension = None
+
+        # 仰角较低或切到固定全景时，以同一沙地贴图填补原工程地块外的视野。
+        def ground_area(actor):
+            xmin, xmax, _, _, zmin, zmax = actor.GetMapper().GetInput().GetBounds()
+            return (xmax - xmin) * (zmax - zmin)
+
+        terrain = max(actors, key=ground_area)
+        sand_texture = terrain.GetProperty().GetTexture('albedoTex')
+        if sand_texture:
+            extension = pv.Plane(center=(0., 0., -.382), i_size=22., j_size=22.,
+                                 i_resolution=1, j_resolution=1)
+            xmin, xmax, _, _, zmin, zmax = terrain.GetBounds()
+            extension.active_texture_coordinates = (
+                (extension.points[:, :2] - (xmin, -zmax)) / (xmax - xmin, zmax - zmin))
+            far_image = pv.wrap(sand_texture.GetInput()).copy(deep=True)
+            colors = vtk_to_numpy(far_image.GetPointData().GetScalars())
+            colors[:, :3] = colors[:, :3] * .72
+            far_image.GetPointData().GetScalars().Modified()
+            texture = pv.Texture(far_image)
+            texture.SetUseSRGBColorSpace(sand_texture.GetUseSRGBColorSpace())
+            texture.repeat = True
+            texture.interpolate = True
+            texture.mipmap = True
+            self.seabed_extension = self.view.add_mesh(
+                extension, texture=texture, ambient=.58, diffuse=.25, pickable=False,
+                reset_camera=False, render=False, name='海底远景')
 
         self.seabed_light = pv.Light(position=(.12, -.45, 2.6), focal_point=(0., 0., -.32),
                                     intensity=.42, color='#bfddea', light_type='scene light')
         self.view.add_light(self.seabed_light)
 
         rng = np.random.default_rng(1226)
-        self.bubble_base = rng.uniform((-.94, -.66, -.275), (.94, .66, .43), size=(24, 3))
+        bubble_edge = self.flight_xy + .52
+        self.bubble_floor = self.stream_min[2]
+        self.bubble_height = FLIGHT_MAX[2] + .12 - self.bubble_floor
+        self.bubble_base = rng.uniform((-bubble_edge[0], -bubble_edge[1], self.bubble_floor),
+                                       (bubble_edge[0], bubble_edge[1], self.bubble_floor + self.bubble_height),
+                                       size=(30, 3))
         self.bubbles = pv.PolyData(self.bubble_base.astype(np.float32))
         self.bubble_actor = self.view.add_mesh(self.bubbles, color='#9bd8de', opacity=.36,
                                               point_size=4., render_points_as_spheres=True,
@@ -435,6 +538,8 @@ class Scene:
             return
         self.seabed_enabled = visible
         self.seabed.SetVisibility(visible)
+        if self.seabed_extension is not None:
+            self.seabed_extension.SetVisibility(visible)
         self.seabed_light.SetSwitch(visible)
         self.bubble_actor.SetVisibility(visible)
         self.grid_actor.SetVisibility(not visible)
@@ -451,9 +556,33 @@ class Scene:
         if size == self.viewport_size or size.width() <= 0:
             return
         # 在窄窗口给水平运动留余量，保持用户通过滚轮选定的相对缩放比例。
-        fitted_scale = max(.46, .56 * size.height() / size.width())
+        aspect = size.height() / size.width()
+        # 固定全景取景由活动范围驱动，边界调整后仍能同时看到航行器和场景参照物。
+        fitted_scale = (max(.55, .68 * aspect) if self.follow_camera
+                        else self.fixed_view_span * max(.56, aspect))
         self.view.camera.parallel_scale *= fitted_scale / self.base_scale
         self.base_scale, self.viewport_size = fitted_scale, size
+
+    def set_camera_follow(self, enabled, position):
+        self.follow_camera = enabled
+        self.viewport_size = None
+        self.fit_viewport()
+        self.pan_camera(position if enabled else HOME_POSITION)
+        # 正交全景拉远相机时构图不变，并为扩大后视野中的近处海床留出深度。
+        camera = self.view.camera
+        focus = np.asarray(camera.focal_point)
+        direction = unit(np.asarray(camera.position) - focus)
+        distance = self.follow_distance if enabled else self.follow_distance + 2. * self.fixed_view_span
+        camera.position = focus + direction * distance
+        self.view.reset_camera_clipping_range()
+
+    def pan_camera(self, position):
+        offset = position - self.camera_anchor
+        if float(np.max(np.abs(offset))) > 1e-6:
+            camera = self.view.camera
+            camera.position = np.asarray(camera.position) + offset
+            camera.focal_point = np.asarray(camera.focal_point) + offset
+            self.camera_anchor[:] = position
 
     def add_lights(self):
         # 三盏相机灯功率和为 1.35，转动相机时主体仍可辨认。
@@ -464,10 +593,11 @@ class Scene:
                                          color=color, intensity=intensity, light_type='camera light'))
 
     def add_floor(self):
-        segments = []
-        for coordinate in np.linspace(-1.2, 1.2, 25):
-            segments.extend([[(coordinate, -1.2, self.floor), (coordinate, 1.2, self.floor)],
-                             [(-1.2, coordinate, self.floor), (1.2, coordinate, self.floor)]])
+        nx, ny = np.ceil((self.flight_xy + .65) * 10).astype(int)
+        segments = [[(x / 10, -ny / 10, self.floor), (x / 10, ny / 10, self.floor)]
+                    for x in range(-nx, nx + 1)]
+        segments += [[(-nx / 10, y / 10, self.floor), (nx / 10, y / 10, self.floor)]
+                     for y in range(-ny, ny + 1)]
         self.grid_actor = self.view.add_mesh(line_mesh(segments), color='#455b66', opacity=.35,
                                              lighting=False, reset_camera=False, render=False)
         shadows = []
@@ -480,6 +610,9 @@ class Scene:
         return shadows
 
     def apply_motion(self, motion, dt):
+        if self.follow_camera:
+            blend = -math.expm1(-dt / .30)
+            self.pan_camera(self.camera_anchor + (motion.position - self.camera_anchor) * blend)
         pitch, yaw, roll = motion.attitude
         attitude = attitude_matrix(pitch, yaw, roll)
         hull_pose = transform(attitude, motion.position)
@@ -504,11 +637,12 @@ class Scene:
         if self.seabed_enabled:
             self.bubble_time += dt
             points = self.bubbles.points
-            points[:, 2] = -.275 + (self.bubble_base[:, 2] + .275 + self.bubble_time * .038) % .705
+            points[:, 2] = self.bubble_floor + (
+                self.bubble_base[:, 2] - self.bubble_floor + self.bubble_time * .038) % self.bubble_height
             points[:, 0] = self.bubble_base[:, 0] + .009 * np.sin(self.bubble_time + 14 * self.bubble_base[:, 1])
             self.bubbles.GetPoints().Modified()
 
-        drift = motion.flow
+        drift = motion.velocity / TRAVEL_SPEED['FWD']
         speed = float(np.linalg.norm(drift))
         self.flow_actor.SetVisibility(speed >= .012)
         if speed >= .012:
@@ -539,24 +673,33 @@ def command_frame(code, speed):
 class LoopbackTransport(QObject):
     received = Signal(str)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pending = deque()
+
     def send(self, frame):
         # 从线上格式反解并重算 CRC，避免用 GUI 状态直接伪造成功回执。
-        match = re.fullmatch(r'\$(CMD,([A-Z_]+),([0-9]{1,3}))\*([0-9A-F]{2})', frame)
+        match = re.fullmatch(r'\$(CMD,([A-Z_+]+),([0-9]{1,3}))\*([0-9A-F]{2})', frame)
         if match:
             body, code, speed, checksum = match.groups()
             valid_speed = int(speed) == 0 if code == 'STOP' else 10 <= int(speed) <= 100
-            valid = code in COMMANDS and valid_speed and crc8(body.encode('ascii')) == int(checksum, 16)
+            axes = [ACTION_AXIS.get(action) for action in code.split('+')]
+            valid_code = code == 'STOP' or (None not in axes and len(set(axes)) == len(axes))
+            valid = valid_code and valid_speed and crc8(body.encode('ascii')) == int(checksum, 16)
             reply = f'$ACK,{code},{"OK" if valid else "ERR"}'
         else:
             reply = '$ACK,UNKNOWN,ERR'
-        QTimer.singleShot(45, self, lambda: self.received.emit(reply))
+        # 连续按键可能让多个回执在同一帧到期，按发报顺序取出回执。
+        self.pending.append(reply)
+        QTimer.singleShot(45, self, lambda: self.received.emit(self.pending.popleft()))
 
 
 # ─── 主窗口 ──────────────────────────────────────────────────────────
 STYLE = '''
 QWidget { background: #14232c; color: #dce8ee; font-size: 13px; }
 QWidget#controls { background: #172832; border-right: 1px solid #2f424e; }
-QWidget#controls QLabel, QWidget#controls QWidget#directionPad { background: transparent; }
+QWidget#controls QLabel, QWidget#controls QWidget#directionPad,
+QWidget#controls QWidget#heavePad { background: transparent; }
 QLabel#heading { font-size: 19px; font-weight: 600; color: #f1f7f9; }
 QLabel#section { font-size: 14px; font-weight: 600; color: #eaf3f6; }
 QLabel[muted="true"] { color: #a6b9c3; }
@@ -565,7 +708,7 @@ QLabel#statusValue { color: #e7f1f3; }
 QPushButton { background: #223742; border: 1px solid #3b525e; border-radius: 6px;
               padding: 0 8px; min-height: 36px; color: #e1edf0; }
 QPushButton:hover { background: #2b4652; }
-QPushButton:checked { background: #194b48; border-color: #6ad3c0; color: #d4fff5; }
+QPushButton:checked, QPushButton[driving="true"] { background: #194b48; border-color: #6ad3c0; color: #d4fff5; }
 QPushButton:focus { border-color: #b1eefa; }
 QPushButton[stop="true"] { color: #ffd6cb; }
 QSlider { outline: none; }
@@ -580,7 +723,9 @@ QFrame#line { color: #344853; }
 QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
 QFrame#sceneStatus QLabel { background: transparent; }
 QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
-QPushButton#seabedToggle { min-height: 22px; max-height: 24px; padding: 0 8px; }
+QPushButton#seabedToggle, QPushButton#followToggle, QPushButton#homeButton {
+    min-height: 22px; max-height: 24px; padding: 0 8px;
+}
 QPushButton#seabedToggle:disabled { color: #92a6ae; border-color: #344956; }
 '''
 
@@ -606,6 +751,7 @@ class MainWindow(QMainWindow):
         self.speed_debounce = QTimer(self, interval=250, singleShot=True)
         self.speed_debounce.timeout.connect(lambda: self.send_command(self.motion.code))
         self.buttons = {}
+        self.held_inputs = {}
 
         container = QWidget(self)
         self.setCentralWidget(container)
@@ -620,11 +766,15 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
         self.scene = Scene(right, hull)
+        self.motion.clearance = self.scene.clearance
         right_layout.addWidget(self.scene.view, 1)
         right_layout.addWidget(self.make_scene_status())
         layout.addWidget(right, 1)
 
         self.transport.received.connect(lambda frame: self.log_frame('RX', frame))
+        home = QShortcut(QKeySequence(Qt.Key.Key_Home), self)
+        home.setAutoRepeat(False)
+        home.activated.connect(self.reset_navigation)
         self.scene.apply_motion(self.motion, 0.)
         self.frame_timer = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
         self.frame_timer.timeout.connect(self.on_frame)
@@ -632,44 +782,44 @@ class MainWindow(QMainWindow):
         self.frame_count = 0
         self.fps = 0.
         self.update_readouts()
+        QApplication.instance().installEventFilter(self)
 
     def make_controls(self):
         panel = QWidget()
         panel.setObjectName('controls')
         panel.setFixedWidth(330)
         contents = QVBoxLayout(panel)
-        contents.setContentsMargins(20, 20, 20, 16)
-        contents.setSpacing(8)
+        contents.setContentsMargins(20, 16, 20, 12)
+        contents.setSpacing(7)
         contents.addWidget(label('小海龙 · 运动控制', 'heading'))
         contents.addWidget(label('虚拟回环 · 指令与姿态演示', muted=True))
         contents.addSpacing(5)
-        contents.addWidget(label('运动指令', 'section'))
+        contents.addWidget(label('前后与转向', 'section'))
 
         pad = QWidget()
         pad.setObjectName('directionPad')
         grid = QGridLayout(pad)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
-        directions = (('TURN_L', 'FWD', 'TURN_R'), ('LEFT', 'STOP', 'RIGHT'), ('UP', 'BWD', 'DOWN'))
+        directions = ((None, 'FWD', None), ('TURN_L', 'STOP', 'TURN_R'), (None, 'BWD', None))
         for row, codes in enumerate(directions):
             for column, code in enumerate(codes):
-                name, key, *_ = COMMANDS[code]
-                button = QPushButton(f'{name}  {key}' if code != 'STOP' else name)
-                button.setAccessibleName(f'{name}（快捷键 {key}）')
-                button.setToolTip(f'{name}（{key}）')
-                if code in LATERAL_COMMANDS:
-                    button.setToolTip(f'{name}（{key}）：转向、推进、回正')
-                button.setCheckable(code != 'STOP')
-                button.setProperty('stop', code == 'STOP')
-                button.clicked.connect(lambda _checked=False, selected=code: self.select_command(selected))
-                grid.addWidget(button, row, column)
-                grid.setColumnStretch(column, 1)
-                self.buttons[code] = button
-                sequence = QKeySequence(Qt.Key.Key_Space if code == 'STOP' else key)
-                shortcut = QShortcut(sequence, self)
-                shortcut.setAutoRepeat(False)
-                shortcut.activated.connect(lambda selected=code: self.select_command(selected))
+                if code is not None:
+                    grid.addWidget(self.make_motion_button(code), row, column)
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
         contents.addWidget(pad)
+
+        contents.addSpacing(4)
+        contents.addWidget(label('升降', 'section'))
+        heave_pad = QWidget()
+        heave_pad.setObjectName('heavePad')
+        heave_row = QHBoxLayout(heave_pad)
+        heave_row.setContentsMargins(0, 0, 0, 0)
+        heave_row.setSpacing(8)
+        for code in ('UP', 'DOWN'):
+            heave_row.addWidget(self.make_motion_button(code), 1)
+        contents.addWidget(heave_pad)
         contents.addSpacing(6)
 
         speed_row = QHBoxLayout()
@@ -698,8 +848,8 @@ class MainWindow(QMainWindow):
         table.setVerticalSpacing(4)
         table.setColumnStretch(1, 1)
         self.status = {}
-        for row, name in enumerate(('当前动作', '首桨 · 左 / 右', '中桨 · 左 / 右',
-                                    '尾桨 · 左 / 右', '俯仰 / 偏航 / 横滚', '渲染帧率')):
+        for row, name in enumerate(('当前动作', '位置 X / Y / Z', '航行边界', '首桨 · 左 / 右',
+                                    '中桨 · 左 / 右', '尾桨 · 左 / 右', '俯仰 / 偏航 / 横滚', '渲染帧率')):
             table.addWidget(label(name, muted=True), row, 0)
             value = label(name='statusValue')
             table.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
@@ -715,11 +865,33 @@ class MainWindow(QMainWindow):
         self.log.setMaximumBlockCount(600)
         self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.log.setFont(QFont('Consolas', 9))
-        self.log.setMinimumHeight(70)
+        self.log.setMinimumHeight(48)
         contents.addWidget(self.log, 1)
-        self.hint = label('再次按同一指令退出 · 空格停机', muted=True)
-        contents.addWidget(self.hint)
+        footer = QHBoxLayout()
+        footer.addWidget(label('松开停止对应动作 · Esc 停机', muted=True))
+        footer.addStretch(1)
+        home = QPushButton('回起点')
+        home.setObjectName('homeButton')
+        home.setToolTip('回起点（Home）')
+        home.clicked.connect(self.reset_navigation)
+        footer.addWidget(home)
+        contents.addLayout(footer)
         return panel
+
+    def make_motion_button(self, code):
+        name, key, *_ = COMMANDS[code]
+        keys = f'{key} / {EXTRA_KEYS[code][1]}' if code in EXTRA_KEYS else key
+        button = QPushButton(f'{name}  {keys}')
+        button.setAccessibleName(f'{name}（快捷键 {keys}）')
+        button.setToolTip(f'{name}（{keys}）' if code == 'STOP' else f'按住{name}（{keys}），松开停止')
+        button.setProperty('stop', code == 'STOP')
+        if code == 'STOP':
+            button.pressed.connect(self.stop_controls)
+        else:
+            button.pressed.connect(lambda: self.press_control(('mouse', code), code))
+            button.released.connect(lambda: self.release_control(('mouse', code)))
+        self.buttons[code] = button
+        return button
 
     def make_scene_status(self):
         bar = QFrame()
@@ -727,7 +899,7 @@ class MainWindow(QMainWindow):
         bar.setFixedHeight(34)
         row = QHBoxLayout(bar)
         row.setContentsMargins(16, 0, 16, 0)
-        row.setSpacing(16)
+        row.setSpacing(10)
         self.scene_command = label()
         self.scene_speed = label(muted=True)
         row.addWidget(self.scene_command)
@@ -736,6 +908,14 @@ class MainWindow(QMainWindow):
         legend.setToolTip('箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
         row.addWidget(legend)
         row.addStretch(1)
+        follow = QPushButton('跟随')
+        follow.setObjectName('followToggle')
+        follow.setAccessibleName('切换跟随与固定观察')
+        follow.setToolTip('打开时相机跟随航行器，关闭时固定相机观察场景内的位移')
+        follow.setCheckable(True)
+        follow.setChecked(self.scene.follow_camera)
+        follow.toggled.connect(lambda enabled: self.scene.set_camera_follow(enabled, self.motion.position))
+        row.addWidget(follow)
         mode = QPushButton('海底')
         mode.setObjectName('seabedToggle')
         mode.setAccessibleName('切换海底场景与网格')
@@ -748,20 +928,83 @@ class MainWindow(QMainWindow):
         row.addWidget(label(f'{self.locale.toString(self.triangle_count)} 个三角面', muted=True))
         return bar
 
-    def select_command(self, selected):
-        code = 'STOP' if selected == self.motion.code else selected
+    def reset_navigation(self):
+        self.stop_controls()
+        self.motion.reset_navigation()
+        self.update_readouts()
+
+    def press_control(self, source, code):
+        if source not in self.held_inputs:
+            self.held_inputs[source] = code
+            self.apply_held_controls()
+
+    def release_control(self, source):
+        if source in self.held_inputs:
+            del self.held_inputs[source]
+            self.apply_held_controls()
+
+    def apply_held_controls(self):
+        active = {ACTION_AXIS[code]: code for code in self.held_inputs.values()}
+        combined = '+'.join(active[axis] for axis in sorted(active))
+        self.apply_command(combined or 'STOP')
+
+    def stop_controls(self):
+        self.held_inputs.clear()
+        self.apply_command('STOP')
+
+    def apply_command(self, code):
+        if code == self.motion.code:
+            return
         self.speed_debounce.stop()
-        self.motion.code = code
-        for motion_code, button in self.buttons.items():
-            if button.isCheckable():
-                button.setChecked(motion_code == code)
+        previous = set(self.motion.actions)
+        self.motion.set_command(code)
+        current = set(self.motion.actions)
+        for action in previous ^ current:
+            button = self.buttons[action]
+            button.setProperty('driving', action in current)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
         self.update_readouts()
         self.send_command(code)
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self and kind in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+            self.stop_controls()
+        if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            return super().eventFilter(watched, event)
+        if not isinstance(watched, QWidget) or watched.window() is not self:
+            return super().eventFilter(watched, event)
+
+        key = event.key()
+        source = ('key', key, event.nativeScanCode() if key == Qt.Key.Key_Shift else 0)
+        modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
+        if event.modifiers() & modifiers and source not in self.held_inputs:
+            return super().eventFilter(watched, event)
+        if key not in MOTION_KEYS and key != Qt.Key.Key_Escape:
+            # 旧键不再作为指令，也不让三维视图的默认 Q 键关闭窗口。
+            if watched is self.scene.view and key in (Qt.Key.Key_Q, Qt.Key.Key_E):
+                event.accept()
+                return True
+            return super().eventFilter(watched, event)
+
+        event.accept()
+        if kind == QEvent.Type.ShortcutOverride or event.isAutoRepeat():
+            return True
+        if kind == QEvent.Type.KeyRelease:
+            self.release_control(source)
+        elif key == Qt.Key.Key_Escape:
+            self.stop_controls()
+        else:
+            self.press_control(source, MOTION_KEYS[key])
+        return True
 
     def set_speed(self, speed):
         self.motion.speed = speed
         self.speed_value.setText(f'{speed}%')
-        self.speed_debounce.start()
+        if self.motion.code != 'STOP':
+            self.speed_debounce.start()
 
     def send_command(self, code):
         """唯一的发送入口。在这里把回环通道替换为真实串口。"""
@@ -782,11 +1025,12 @@ class MainWindow(QMainWindow):
         self.motion.external_attitude[:] = adjustment
 
     def update_readouts(self):
-        action = COMMANDS[self.motion.code][0]
-        display = '待机' if self.motion.code == 'STOP' and not np.any(self.motion.rpm) else action
-        if self.motion.code in LATERAL_COMMANDS and self.motion.previous_code == self.motion.code:
-            display = f'{display} · {self.motion.transfer_phase}'
+        display = ' + '.join(COMMANDS[action][0] for action in self.motion.actions) or '待机'
         self.status['当前动作'].setText(display)
+        offset = self.motion.position - HOME_POSITION
+        self.status['位置 X / Y / Z'].setText(' / '.join(
+            self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset))
+        self.status['航行边界'].setText(self.motion.boundary or '—')
         for station, right, left in zip(('尾', '中', '首'), self.motion.rpm[0::2], self.motion.rpm[1::2]):
             values = []
             for rpm in (left, right):
@@ -797,8 +1041,8 @@ class MainWindow(QMainWindow):
             f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
             for value in self.motion.attitude))
         self.status['渲染帧率'].setText(f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—')
-        self.scene_command.setText(f'当前指令  {display}')
-        self.scene_speed.setText(f'实际速度  {self.motion.effective_speed}%')
+        self.scene_command.setText(display)
+        self.scene_speed.setText(f'航速 {self.locale.toString(self.motion.effective_speed, "f", 2)} 艇长/s')
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -824,6 +1068,8 @@ class MainWindow(QMainWindow):
             self.update_readouts()
 
     def closeEvent(self, event):
+        self.stop_controls()
+        QApplication.instance().removeEventFilter(self)
         self.frame_timer.stop()
         self.speed_debounce.stop()
         self.scene.view.close()

@@ -6,6 +6,7 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 | 版本 | 内容 |
 |---|---|
+| [v0.3](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.3) | 场景相对航行、组合操控、扩大的空气墙范围 |
 | [v0.2](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.2) | 实时 3D 海底、一键启动、海底与网格切换 |
 | [v0.1](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.1) | 网格版、左右移动、升降推力与六桨受力箭头 |
 
@@ -23,28 +24,29 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 默认速度为 60%。
 
-v0.2 默认显示海底，点击右下角「海底」在海底与网格之间切换。请把 `assets/seabed.glb` 和程序保持在同一套目录结构中。小海龙艇体 STL 由本机提供。
+启动后默认显示海底，点击右下角「海底」在海底与网格之间切换。请把 `assets/seabed.glb` 和程序保持在同一套目录结构中。小海龙艇体 STL 由本机提供。
 
 | 快捷键 | 动作 |
 |---|---|
 | W / S | 前进 / 后退 |
-| A / D | 左移 / 右移 |
-| Q / E | 左转 / 右转 |
-| R / F | 上浮 / 下潜 |
-| 空格 | 停止 |
+| A / D | 左转 / 右转 |
+| R 或空格 | 上浮 |
+| F 或 Shift | 下潜 |
+| Esc | 全部停机 |
+| Home | 回到起点 |
 
-再次触发当前运动指令会停机。左键拖动旋转视角，滚轮缩放，中键拖动平移。
+鼠标按钮与键盘均采用按住运动。前后、转向和升降可以组合，松开某一键后停止对应动作。同一轴的相反键同时按下时，以最近按下的键为准。停止后艇体留在当前位置与朝向。
 
-六个导管均无艇体横向分力。A/D 通过差速转向、沿桨轴推进和恢复原航向完成左右移。R/F 由首尾斜桨反向配合，中段停桨。琥珀色箭头沿各导管的轴线指向艇体受力方向，长度随仿真转速变化。
+艇体中心的水平活动范围为 X ±1.45、Y ±0.90 个艇长。上浮上限为起点上方 0.425 个艇长，下潜深度按海底净空计算。触及空气墙时对应方向的航速归零。点击「跟随」切换跟随和固定视角，左键拖动旋转视角，滚轮缩放，中键拖动平移。
 
-艇体运动与桨速采用演示映射。指令通道默认使用虚拟回环，代码提供 `send_command` 串口替换点与 `update_attitude(pitch, yaw, roll)` 姿态入口。
+琥珀色箭头沿各导管的轴线指向艇体受力方向，长度随仿真转速变化。指令通道默认使用虚拟回环，组合指令以 `+` 连接各单轴代码，例如 `FWD+TURN_L`。代码提供 `send_command` 串口替换点和 `update_attitude(pitch, yaw, roll)` 姿态入口。
 
 ## 运行截图
 
-[海底待机](screenshots/06%20海底场景.png) · [海底推进](screenshots/07%20海底推进.png) · [海底上浮](screenshots/08%20海底上浮.png)
+[组合操控](screenshots/11%20组合操控.png) · [扩大后的航行边界](screenshots/12%20扩大后的航行边界.png)
 
 ## 桨位和验证
 
 使用提示词原始六桨坐标。实际 STL 截面显示 #2、#3、#4、#5 桨心偏向艇体中心线，部分桨叶可能与内壁相交。参见[六桨定位检查](screenshots/六桨定位检查.png)。STL 文件在本机通过 `--stl` 读取。
 
-Windows 上使用 Python 3.14.2、PySide6 6.11.2、PyVista 0.49.3 和 pyvistaqt 0.14.1 实测，海底模式帧率为 53.6–63.5 fps，一键启动约 5.4 秒。
+Windows 本机已验证一键启动、组合操控、逐轴停止和四个水平边界。上浮限位和下潜净空也已通过验证。
