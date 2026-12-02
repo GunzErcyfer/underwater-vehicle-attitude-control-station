@@ -75,17 +75,16 @@ if install_dependencies:
 prepare_dependencies(install_dependencies)
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLocale, QObject, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtCore import QEvent, QLocale, QObject, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 os.environ['QT_API'] = 'pyside6'
 import pyvista as pv
 from pyvistaqt import QtInteractor
-from vtkmodules.util.numpy_support import vtk_to_numpy
 from vtkmodules.vtkCommonCore import vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkRenderingCore import vtkActor, vtkAssembly, vtkPolyDataMapper
@@ -126,13 +125,25 @@ MOTION_KEYS.update({key: action for action, (key, _) in EXTRA_KEYS.items()})
 ROTOR_SIDES = np.array([rotor[3] for rotor in ROTORS])
 HEAVE_RATIOS = .55 * np.sign([rotor[1][2] for rotor in ROTORS])
 RPM_LIMIT = 1500.
-FLIGHT_MIN = np.array((-1.45, -.90, -.10))
-FLIGHT_MAX = np.array((1.45, .90, .65))
+FLIGHT_MIN = np.array((-2.90, -1.80, -.23))
+FLIGHT_MAX = np.array((2.90, 1.80, .65))
 HOME_POSITION = np.array((0., 0., .225))
 TRAVEL_SPEED = {'FWD': .53, 'BWD': .40, 'UP': .25, 'DOWN': .25}
 AXIS_LIMITS = ('X 轴边界', 'Y 轴边界', '高度边界')
+WALL_FACES = ('-X', '+X', '-Y', '+Y', '-Z', '+Z')
 SEABED_LIMIT = '海底净空限制'
 THRUST_COLOR = '#ffc46b'
+MAX_CURRENT_SPEED = .50
+HOVER_YAW_RATE = 150.
+
+
+def current_velocity(speed, heading):
+    angle = math.radians(heading)
+    return np.array((speed * math.cos(angle), speed * math.sin(angle), 0.))
+
+
+def hover_thrust(current_speed):
+    return current_speed / TRAVEL_SPEED['FWD']
 
 
 # ─── STL 解析 ────────────────────────────────────────────────────────
@@ -245,15 +256,19 @@ def make_rotor(radius):
 
 # ─── 运动状态机 ──────────────────────────────────────────────────────
 class Motion:
-    def __init__(self, clearance=None):
+    def __init__(self):
         self.code, self.speed = 'STOP', 60
         self.actions = ()
         self.rpm = np.zeros(len(ROTORS))
         self.position = HOME_POSITION.copy()
         self.velocity = np.zeros(3)
+        self.propulsion_velocity = np.zeros(3)
+        self.current_speed = 0.
+        self.current_heading = 0
+        self.current = np.zeros(3)
         self.boundary = ''
         self.active_boundary = ''
-        self.clearance = clearance
+        self.walls = ()
         self.pitch = self.yaw = self.roll = self.yaw_rate = 0.
         self.external_attitude = np.zeros(3)
         self.angles = np.array([16., 41., 36., 60., 22., 52.])
@@ -270,57 +285,114 @@ class Motion:
     def reset_navigation(self):
         self.set_command('STOP')
         self.position[:] = HOME_POSITION
+        self.velocity.fill(0.)
         self.pitch = self.yaw = self.roll = 0.
         self.boundary = ''
         self.active_boundary = ''
+        self.walls = ()
+
+    def set_current(self, speed, heading):
+        self.current_speed = speed
+        self.current_heading = heading
+        self.current[:] = current_velocity(speed, heading)
 
     def set_command(self, code):
-        if self.code != code:
+        if code == 'HOVER':
+            # 从正在执行的动作接管，首帧沿用速度、姿态和桨速。
+            self.code = code
+            self.actions = ()
+            self.boundary = self.active_boundary
+            return
+        if self.code != code and not self.current_speed:
             self.boundary = ''
             self.active_boundary = ''
+            self.walls = ()
         self.code = code
         self.actions = () if code == 'STOP' else tuple(code.split('+'))
         surge, turn, heave = (any(action in group for action in self.actions) for group in ACTION_GROUPS)
         # 只停止已经松开的轴，例如松开 A 后依然保持 W 带来的前进速度。
         if not surge:
-            self.velocity[:2] = 0.
+            self.propulsion_velocity[:2] = 0.
+            if not self.current_speed:
+                self.velocity[:2] = 0.
         if not turn:
             self.yaw_rate = 0.
         if not heave:
+            self.propulsion_velocity[2] = 0.
             self.velocity[2] = 0.
         if code == 'STOP':
             self.rpm.fill(0.)
 
+    def advance_hover(self, dt):
+        blend = -math.expm1(-dt / .30)
+        steer_blend = -math.expm1(-dt / .13)
+        yaw_error = 0.
+        if self.current_speed:
+            upstream = 180. - self.current_heading
+            yaw_error = (upstream - self.attitude[1] + 180.) % 360. - 180.
+        target_rate = np.clip(3.5 * yaw_error, -HOVER_YAW_RATE, HOVER_YAW_RATE)
+        self.yaw_rate += (target_rate - self.yaw_rate) * steer_blend
+        aligned = abs(yaw_error) < .12 and abs(self.yaw_rate) < .45
+        if aligned:
+            self.yaw += yaw_error
+            self.yaw_rate = 0.
+        self.yaw = (self.yaw + self.yaw_rate * dt + 180.) % 360. - 180.
+        self.pitch -= self.attitude[0] * blend
+        self.roll -= self.attitude[2] * blend
+
+        # 沿艇首轴制动，转向期间仍允许尚未抵消的水流和惯性产生位移。
+        forward = current_velocity(1., -self.attitude[1])
+        balance = -float(np.dot(self.current, forward))
+        braking = -.65 * float(np.dot(self.velocity, forward))
+        surge = float(np.clip(balance + braking, -TRAVEL_SPEED['BWD'], TRAVEL_SPEED['FWD']))
+        target_velocity = -self.current + (surge - balance) * forward if aligned else surge * forward
+        self.move(target_velocity, dt, blend)
+
+        throttle = (surge / TRAVEL_SPEED['FWD'] if surge >= 0.
+                    else surge * .70 / TRAVEL_SPEED['BWD'])
+        differential = .32 * self.yaw_rate / HOVER_YAW_RATE
+        ratios = np.clip(throttle + differential * (1 - 2 * ROTOR_SIDES), -1., 1.)
+        self.rpm += (ratios * RPM_LIMIT - self.rpm) * blend
+        steady_rpm = RPM_LIMIT * hover_thrust(self.current_speed)
+        if (aligned and np.linalg.norm(self.propulsion_velocity + self.current) < .001
+                and np.max(np.abs(self.rpm - steady_rpm)) < 2.):
+            self.propulsion_velocity[:] = -self.current
+            self.velocity.fill(0.)
+            self.rpm.fill(steady_rpm)
+        self.spin_rotors(dt)
+
+    def spin_rotors(self, dt):
+        for i, (_, _, _, _, sign) in enumerate(ROTORS):
+            self.angles[i] = (self.angles[i] + self.rpm[i] * sign / 60. * 360. * dt * .15) % 360.
+
     def move(self, target_velocity, dt, blend):
-        self.velocity += (target_velocity - self.velocity) * blend
-        self.velocity[(np.abs(target_velocity) < 1e-8) & (np.abs(self.velocity) < .001)] = 0.
+        propulsion = self.propulsion_velocity
+        propulsion += (target_velocity - propulsion) * blend
+        propulsion[(np.abs(target_velocity) < 1e-8) & (np.abs(propulsion) < .001)] = 0.
+        self.velocity[:] = propulsion + self.current
         proposed = self.position + self.velocity * dt
         destination = np.clip(proposed, FLIGHT_MIN, FLIGHT_MAX)
         limited = proposed != destination
+        # 保留逆着水流的推力响应，才能逐渐克服水流并离开墙面。
+        propulsion[limited & (propulsion * self.velocity > 0.)] = 0.
         self.velocity[limited] = 0.
         boundary = next((name for hit, name in zip(limited, AXIS_LIMITS) if hit), '')
-
-        if self.clearance is not None:
-            floor = self.clearance.at(destination[:2])
-            old_floor = self.clearance.at(self.position[:2])
-            if floor > max(old_floor, self.position[2], destination[2]) + 1e-6:
-                # 不因撞到较高的场景网格替操作者上浮，先停水平运动，留出升高绕行的余地。
-                destination[:2] = self.position[:2]
-                self.velocity[:2] = 0.
-                floor = old_floor
-                boundary = SEABED_LIMIT
-            if destination[2] < floor:
-                destination[2] = floor
-                self.velocity[2] = max(0., self.velocity[2])
-                boundary = SEABED_LIMIT
+        walls = tuple(WALL_FACES[2 * axis + int(proposed[axis] > FLIGHT_MAX[axis])]
+                      for axis in np.flatnonzero(limited))
 
         self.position[:] = destination
+        self.walls = walls
         self.active_boundary = boundary
         if boundary:
             self.boundary = boundary
 
     def advance(self, dt):
+        if self.code == 'HOVER':
+            self.advance_hover(dt)
+            return
         if not self.actions:
+            if self.current_speed or self.active_boundary or self.velocity.any():
+                self.move(np.zeros(3), dt, 1.)
             return
         ratios = np.zeros(len(ROTORS))
         local_velocity = np.zeros(3)
@@ -344,17 +416,17 @@ class Motion:
         target_velocity = rotation((0, 0, 1), -self.attitude[1]) @ local_velocity * fraction
         self.move(target_velocity, dt, blend)
         self.rpm += (ratios * (RPM_LIMIT * fraction) - self.rpm) * blend
-        for i, (_, _, _, _, sign) in enumerate(ROTORS):
-            self.angles[i] = (self.angles[i] + self.rpm[i] * sign / 60. * 360. * dt * .15) % 360.
+        self.spin_rotors(dt)
         self.rpm[(ratios == 0) & (np.abs(self.rpm) < .5)] = 0.
 
 
 # ─── 3D 场景 ─────────────────────────────────────────────────────────
-TRACK_COLUMNS = ('time_ms', 'command', 'speed_setting_pct', 'boundary', 'event',
+LEGACY_TRACK_COLUMNS = ('time_ms', 'command', 'speed_setting_pct', 'boundary', 'event',
                  'x_hull_length', 'y_hull_length', 'z_hull_length',
                  'pitch_deg', 'yaw_deg', 'roll_deg', 'vx_hull_length_s', 'vy_hull_length_s', 'vz_hull_length_s',
                  'stern_right_rpm', 'stern_left_rpm', 'mid_right_rpm', 'mid_left_rpm', 'bow_right_rpm', 'bow_left_rpm',
                  'stern_right_deg', 'stern_left_deg', 'mid_right_deg', 'mid_left_deg', 'bow_right_deg', 'bow_left_deg')
+TRACK_COLUMNS = (*LEGACY_TRACK_COLUMNS, 'current_speed_hull_length_s', 'current_heading_deg', 'wall_faces')
 
 
 @dataclass(frozen=True)
@@ -369,6 +441,9 @@ class TrackSample:
     velocity: np.ndarray
     rpm: np.ndarray
     angles: np.ndarray
+    current_speed: float = 0.
+    current_heading: int = 0
+    walls: tuple = ()
 
     @property
     def effective_speed(self):
@@ -376,7 +451,8 @@ class TrackSample:
 
     def row(self):
         return (self.ms, self.code, self.speed, self.boundary, self.event, *(self.position - HOME_POSITION),
-                *self.attitude, *self.velocity, *self.rpm, *self.angles)
+                *self.attitude, *self.velocity, *self.rpm, *self.angles,
+                self.current_speed, self.current_heading, ' '.join(self.walls))
 
     def interpolate(self, later, ms):
         fraction = (ms - self.ms) / (later.ms - self.ms)
@@ -386,94 +462,62 @@ class TrackSample:
                            self.position + fraction * (later.position - self.position),
                            (self.attitude + fraction * angle_delta + 180.) % 360. - 180.,
                            self.velocity + fraction * (later.velocity - self.velocity),
-                           self.rpm + fraction * (later.rpm - self.rpm), self.angles + fraction * rotor_delta)
+                           self.rpm + fraction * (later.rpm - self.rpm), self.angles + fraction * rotor_delta,
+                           self.current_speed, self.current_heading, self.walls)
 
 
 def read_track_csv(path):
     samples = []
     with path.open(encoding='utf-8-sig', newline='') as file:
         reader = csv.reader(file, strict=True)
-        if tuple(next(reader, ())) != TRACK_COLUMNS:
+        columns = tuple(next(reader, ()))
+        if columns not in (TRACK_COLUMNS, LEGACY_TRACK_COLUMNS):
             raise ValueError('CSV 列名与上位机的航迹格式不匹配。')
+        legacy = columns == LEGACY_TRACK_COLUMNS
         previous_ms = -1
         for row in reader:
             try:
-                if len(row) != len(TRACK_COLUMNS):
+                if len(row) != len(columns):
                     raise ValueError
                 ms, speed = int(row[0]), int(row[2])
                 code, boundary, event = row[1], row[3], row[4]
                 axes = [ACTION_AXIS.get(action) for action in code.split('+')]
-                values = np.asarray(row[5:], dtype=float)
+                values = np.asarray(row[5:len(LEGACY_TRACK_COLUMNS)], dtype=float)
+                current_speed, current_heading, walls = 0., 0, ()
+                if not legacy:
+                    current_speed, current_heading = float(row[-3]), int(row[-2])
+                    walls = tuple(row[-1].split())
+                    if (not 0. <= current_speed <= MAX_CURRENT_SPEED or not 0 <= current_heading < 360
+                            or len(set(walls)) != len(walls) or any(face not in WALL_FACES for face in walls)):
+                        raise ValueError
+                speed_limit = 1. if legacy else max(TRAVEL_SPEED.values()) + MAX_CURRENT_SPEED
                 if (not previous_ms < ms <= 2_147_483_647 or (not samples and ms != 0)
                         or not 10 <= speed <= 100 or event not in ('', 'BOUNDARY', 'HOME')
                         or boundary not in ('', *AXIS_LIMITS, SEABED_LIMIT) or (event == 'BOUNDARY' and not boundary)
-                        or (code != 'STOP' and (None in axes or len(set(axes)) != len(axes)))
-                        or not np.isfinite(values).all() or np.any(np.abs(values[6:9]) > 1.)
+                        or (code not in ('STOP', 'HOVER') and (None in axes or len(set(axes)) != len(axes)))
+                        or not np.isfinite(values).all() or np.any(np.abs(values[6:9]) > speed_limit + 1e-6)
                         or np.any(np.abs(values[9:15]) > RPM_LIMIT + .01)):
                     raise ValueError
                 position = values[:3] + HOME_POSITION
                 if np.any(position < FLIGHT_MIN - 1e-6) or np.any(position > FLIGHT_MAX + 1e-6):
                     raise ValueError
+                if legacy and boundary in AXIS_LIMITS:
+                    axis = AXIS_LIMITS.index(boundary)
+                    lower = (-1.45, -.90, -.10)[axis]
+                    upper = (1.45, .90, .65)[axis]
+                    for side, limit in enumerate((lower, upper)):
+                        if abs(position[axis] - limit) <= 1e-6:
+                            walls = (WALL_FACES[2 * axis + side],)
+                            break
             except (ValueError, OverflowError) as error:
                 raise ValueError(f'第 {reader.line_num} 行含有无效的航迹数据。') from error
             samples.append(TrackSample(ms, code, speed, boundary, event, position,
-                                       (values[3:6] + 180.) % 360. - 180., values[6:9], values[9:15], values[15:21] % 360.))
+                                       (values[3:6] + 180.) % 360. - 180., values[6:9], values[9:15],
+                                       values[15:21] % 360., current_speed, current_heading, walls))
             previous_ms = ms
     if not samples:
         raise ValueError('CSV 中没有航迹记录。')
     return samples
-
-
-class FlightClearance:
-    """从静态海底网格建立保守的净空表。运行时只查询一个单元。"""
-
-    def __init__(self, actors, scene_transform, hull):
-        self.cell = .045
-        self.origin = FLIGHT_MIN[:2].copy()
-        size = np.ceil((FLIGHT_MAX[:2] - self.origin) / self.cell).astype(int) + 1
-        radius = float(np.linalg.norm(hull.points[:, :2], axis=1).max()) + .045
-        padding = math.ceil(radius / self.cell) + 2
-        origin = self.origin - padding * self.cell
-        ground = np.full(tuple(size + 2 * padding), -np.inf, dtype=np.float32)
-
-        for actor in actors:
-            mesh = actor.GetMapper().GetInput()
-            polys = pv.wrap(mesh)
-            if not polys.is_all_triangles:
-                polys = polys.triangulate()
-            faces = polys.faces.reshape(-1, 4)[:, 1:]
-            if not len(faces):
-                continue
-            vtk_matrix = actor.GetMatrix()
-            matrix = scene_transform @ np.array([[vtk_matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
-            vertices = vtk_to_numpy(polys.GetPoints().GetData()) @ matrix[:3, :3].T + matrix[:3, 3]
-            triangles = vertices[faces]
-            low, high = triangles.min(axis=1), triangles.max(axis=1)
-            start = np.floor((low[:, :2] - origin) / self.cell).astype(int)
-            end = np.floor((high[:, :2] - origin) / self.cell).astype(int)
-            start = np.maximum(start, 0)
-            end = np.minimum(end, np.asarray(ground.shape) - 1)
-            overlaps = np.all(start <= end, axis=1)
-            for (x0, y0), (x1, y1), top in zip(start[overlaps], end[overlaps], high[overlaps, 2]):
-                # 用三角面的最高点填入其投影包围盒，边缘单元也留出足够余量。
-                region = ground[x0:x1 + 1, y0:y1 + 1]
-                np.maximum(region, top, out=region)
-
-        self.floor = np.full(tuple(size), -np.inf, dtype=np.float32)
-        for dx in range(-padding + 1, padding):
-            for dy in range(-padding + 1, padding):
-                if math.hypot(dx, dy) * self.cell <= radius + self.cell * math.sqrt(2.):
-                    x, y = padding + dx, padding + dy
-                    region = ground[x:x + size[0], y:y + size[1]]
-                    np.maximum(self.floor, region, out=self.floor)
-        # 船底深度之外，预留前进低头角度和一些视觉间隙。
-        margin = -float(hull.bounds.z_min) + .073
-        self.floor = np.maximum(FLIGHT_MIN[2], self.floor + margin)
-
-    def at(self, xy):
-        index = np.floor((xy - self.origin) / self.cell).astype(int)
-        index = np.clip(index, 0, np.asarray(self.floor.shape) - 1)
-        return float(self.floor[tuple(index)])
 
 
 def line_mesh(segments):
@@ -499,11 +543,12 @@ class Scene:
         self.floor = float(hull.bounds.z_min) + FLIGHT_MIN[2] - .055
         self.seabed = None
         self.water_fog = []
-        self.clearance = None
         self.seabed_enabled = False
         self.seabed_error = '海底场景资产未加载'
         self.add_lights()
         self.shadows = self.add_floor()
+        self.wall_actors = self.add_boundary_walls()
+        self.visible_walls = ()
         self.hull = self.view.add_mesh(hull, color='#92b1c0', ambient=.11, diffuse=.86,
                                        specular=.20, specular_power=34, smooth_shading=False,
                                        reset_camera=False, render=False)
@@ -527,22 +572,21 @@ class Scene:
             arrow.SetVisibility(False)
             self.thrust_arrows.append(arrow)
 
-        rng = np.random.default_rng(62026)
-        stream_edge = self.flight_xy + .66
-        self.stream_min = np.array((-stream_edge[0], -stream_edge[1], self.floor + .012))
-        self.stream_range = np.array((2. * stream_edge[0], 2. * stream_edge[1],
-                                      FLIGHT_MAX[2] + .24 - self.stream_min[2]))
-        self.stream = rng.uniform(self.stream_min, self.stream_min + self.stream_range, (140, 3))
-        self.flow_mesh = line_mesh(np.repeat(self.stream[:, None, :], 2, axis=1))
-        self.flow_actor = self.view.add_mesh(self.flow_mesh, opacity=.25, color='#77afbb',
-                                            lighting=False, reset_camera=False, render=False)
+        flow_edge = self.flight_xy + (.17, .10)
+        self.flow_origins = np.array([(x, y, .36) for x in np.linspace(-flow_edge[0], flow_edge[0], 13)
+                                      for y in np.linspace(-flow_edge[1], flow_edge[1], 9)])
+        self.flow_mesh = line_mesh(np.zeros((3 * len(self.flow_origins), 2, 3)))
+        self.flow_actor = self.view.add_mesh(self.flow_mesh, opacity=.90, color='white', line_width=2,
+                                            lighting=False, pickable=False, reset_camera=False, render=False)
         self.flow_actor.SetVisibility(False)
+        self.flow_actor.UseBoundsOff()
+        self.flow_setting = (0., 0)
 
         self.track_line = self.add_track_mesh((.37, .89, .78))
         self.track_marks = self.add_track_mesh((1., .73, .31), points_only=True)
 
         if SEABED_PATH.is_file():
-            self.load_seabed(SEABED_PATH, hull)
+            self.load_seabed(SEABED_PATH)
 
         camera_height = .71 if self.seabed_enabled else 1.
         eye_offset = np.array((1.3, -2., camera_height))
@@ -614,7 +658,7 @@ class Scene:
             cells.Modified()
             mesh.Modified()
 
-    def load_seabed(self, path, hull):
+    def load_seabed(self, path):
         renderer = self.view.renderer
         prior = {actor.GetAddressAsString('') for actor in renderer.GetActors()}
         self.view.import_gltf(path, set_camera=False)
@@ -625,8 +669,6 @@ class Scene:
 
         # glTF 使用 Y 轴朝上，原窗口使用 Z 轴朝上。整体旋转保留各个网格的原始相对位置。
         self.seabed = vtkAssembly()
-        world = transform(rotation((1, 0, 0), 90.), (0, 0, 0))
-        self.clearance = FlightClearance(actors, world, hull)
         for actor in actors:
             shader = actor.GetShaderProperty()
             uniforms = shader.GetVertexCustomUniforms()
@@ -661,7 +703,7 @@ class Scene:
 
         rng = np.random.default_rng(1226)
         bubble_edge = self.flight_xy + .52
-        self.bubble_floor = self.stream_min[2]
+        self.bubble_floor = -.28
         self.bubble_height = FLIGHT_MAX[2] + .12 - self.bubble_floor
         motes = rng.uniform((-bubble_edge[0], -bubble_edge[1], self.bubble_floor),
                             (bubble_edge[0], bubble_edge[1], self.bubble_floor + self.bubble_height),
@@ -792,7 +834,31 @@ class Scene:
                                               lighting=False, reset_camera=False, render=False))
         return shadows
 
+    def add_boundary_walls(self):
+        actors = {}
+        for axis in range(3):
+            first, second = [i for i in range(3) if i != axis]
+            for side, limits in enumerate((FLIGHT_MIN, FLIGHT_MAX)):
+                points = np.tile(FLIGHT_MIN, (4, 1))
+                points[:, axis] = limits[axis]
+                points[[1, 2], first] = FLIGHT_MAX[first]
+                points[[2, 3], second] = FLIGHT_MAX[second]
+                face = WALL_FACES[2 * axis + side]
+                actor = self.view.add_mesh(
+                    pv.PolyData(points, [4, 0, 1, 2, 3]), color=THRUST_COLOR, opacity=.24,
+                    show_edges=True, edge_color=THRUST_COLOR, edge_opacity=.85, line_width=2,
+                    lighting=False, pickable=False, reset_camera=False, render=False, name=f'空气墙 {face}',
+                )
+                actor.UseBoundsOff()
+                actor.SetVisibility(False)
+                actors[face] = actor
+        return actors
+
     def apply_motion(self, motion, dt):
+        if motion.walls != self.visible_walls:
+            for face, actor in self.wall_actors.items():
+                actor.SetVisibility(face in motion.walls)
+            self.visible_walls = motion.walls
         if self.follow_camera:
             blend = -math.expm1(-dt / .30)
             self.pan_camera(self.camera_anchor + (motion.position - self.camera_anchor) * blend)
@@ -825,17 +891,26 @@ class Scene:
             points[:, 0] = self.bubble_base[:, 0] + .013 * np.sin(self.bubble_time + 14 * self.bubble_base[:, 1])
             self.bubbles.GetPoints().Modified()
 
-        drift = motion.velocity / TRAVEL_SPEED['FWD']
-        speed = float(np.linalg.norm(drift))
-        self.flow_actor.SetVisibility(speed >= .012)
-        if speed >= .012:
-            reverse = -drift / speed
-            self.stream[:] = self.stream_min + (self.stream + reverse * (.48 * dt * speed)
-                                                - self.stream_min) % self.stream_range
-            points = self.flow_mesh.points
-            points[0::2] = self.stream
-            points[1::2] = self.stream + reverse * (.014 + .035 * speed)
-            self.flow_mesh.GetPoints().Modified()
+        flow_setting = (motion.current_speed, motion.current_heading)
+        if flow_setting != self.flow_setting:
+            self.flow_setting = flow_setting
+            self.update_flow_arrows(*flow_setting)
+
+    def update_flow_arrows(self, speed, heading):
+        self.flow_actor.SetVisibility(speed > 0.)
+        if speed <= 0.:
+            return
+        direction = current_velocity(1., heading)
+        lateral = np.array((-direction[1], direction[0], 0.))
+        length = .08 + .24 * speed / MAX_CURRENT_SPEED
+        tips = self.flow_origins + length * direction
+        shoulders = tips - .28 * length * direction
+        points = self.flow_mesh.points.reshape(-1, 6, 3)
+        points[:, 0] = self.flow_origins
+        points[:, 1] = points[:, 2] = points[:, 4] = tips
+        points[:, 3] = shoulders + .15 * length * lateral
+        points[:, 5] = shoulders - .15 * length * lateral
+        self.flow_mesh.GetPoints().Modified()
 
 
 # ─── 指令通道 ────────────────────────────────────────────────────────
@@ -865,9 +940,10 @@ class LoopbackTransport(QObject):
         match = re.fullmatch(r'\$(CMD,([A-Z_+]+),([0-9]{1,3}))\*([0-9A-F]{2})', frame)
         if match:
             body, code, speed, checksum = match.groups()
-            valid_speed = int(speed) == 0 if code == 'STOP' else 10 <= int(speed) <= 100
+            speeds = range(0, 101) if code == 'HOVER' else range(10, 101)
+            valid_speed = int(speed) == 0 if code == 'STOP' else int(speed) in speeds
             axes = [ACTION_AXIS.get(action) for action in code.split('+')]
-            valid_code = code == 'STOP' or (None not in axes and len(set(axes)) == len(axes))
+            valid_code = code in ('STOP', 'HOVER') or (None not in axes and len(set(axes)) == len(axes))
             valid = valid_code and valid_speed and crc8(body.encode('ascii')) == int(checksum, 16)
             reply = f'$ACK,{code},{"OK" if valid else "ERR"}'
         else:
@@ -906,16 +982,20 @@ QFrame#line { color: #344853; }
 QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
 QFrame#sceneStatus QLabel { background: transparent; }
 QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
-QFrame#trackPanel { background: #152630; border-top: 1px solid #354a55; }
-QFrame#trackPanel QLabel { background: transparent; }
-QFrame#trackPanel QComboBox { background: #223742; border: 1px solid #3b525e;
+QFrame#trackPanel, QFrame#currentBar { background: #152630; border-top: 1px solid #354a55; }
+QFrame#trackPanel QLabel, QFrame#currentBar QLabel { background: transparent; }
+QLabel#currentOverlay { background: #152630; color: white; border: 1px solid #4d6772;
+                        border-radius: 6px; padding: 4px 8px; }
+QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox { background: #223742; border: 1px solid #3b525e;
                              border-radius: 6px; padding: 0 8px; min-height: 24px; }
-QFrame#trackPanel QComboBox:focus { border-color: #b1eefa; }
+QFrame#trackPanel QComboBox:focus, QFrame#currentBar QAbstractSpinBox:focus { border-color: #b1eefa; }
 QPushButton#seabedToggle, QPushButton#followToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
     min-height: 22px; max-height: 24px; padding: 0 8px;
 }
 QPushButton#seabedToggle:disabled, QFrame#trackPanel QPushButton:disabled,
-QFrame#trackPanel QComboBox:disabled { color: #92a6ae; border-color: #344956; }
+QFrame#trackPanel QComboBox:disabled, QFrame#currentBar QAbstractSpinBox:disabled {
+    color: #92a6ae; border-color: #344956;
+}
 '''
 
 
@@ -925,6 +1005,59 @@ def label(text='', name='', muted=False):
     if muted:
         widget.setProperty('muted', True)
     return widget
+
+
+class MiniMap(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setFixedSize(180, 136)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAccessibleName('俯视小地图')
+        self.area = QRectF(16, 32, 148, 148 * (FLIGHT_MAX[1] - FLIGHT_MIN[1]) / (FLIGHT_MAX[0] - FLIGHT_MIN[0]))
+        self.pose = (*HOME_POSITION[:2], 0., ())
+
+    def set_motion(self, motion):
+        pose = (*motion.position[:2], motion.attitude[1], motion.walls)
+        if pose != self.pose:
+            self.pose = pose
+            self.update()
+
+    def map_point(self, x, y):
+        return QPointF(
+            self.area.left() + (x - FLIGHT_MIN[0]) / (FLIGHT_MAX[0] - FLIGHT_MIN[0]) * self.area.width(),
+            self.area.bottom() - (y - FLIGHT_MIN[1]) / (FLIGHT_MAX[1] - FLIGHT_MIN[1]) * self.area.height(),
+        )
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QColor('#4d6772'))
+            painter.setBrush(QColor('#152630'))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 6, 6)
+            painter.setPen(QColor('#dce8ee'))
+            painter.drawText(QPointF(12, 22), '小地图')
+            painter.setPen(QColor('#758e9b'))
+            painter.setBrush(QColor('#10202a'))
+            painter.drawRect(self.area)
+
+            x, y, yaw, walls = self.pose
+            edges = ((self.area.topLeft(), self.area.bottomLeft()), (self.area.topRight(), self.area.bottomRight()),
+                     (self.area.bottomLeft(), self.area.bottomRight()), (self.area.topLeft(), self.area.topRight()))
+            painter.setPen(QPen(QColor(THRUST_COLOR), 2.))
+            for face, edge in zip(WALL_FACES, edges):
+                if face in walls:
+                    painter.drawLine(*edge)
+            origin = self.map_point(*HOME_POSITION[:2])
+            painter.setPen(QColor('#a6b9c3'))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(origin, 3., 3.)
+            painter.drawText(QPointF(82, 22), '+X →  +Y ↑')
+
+            painter.translate(self.map_point(x, y))
+            painter.rotate(yaw)
+            painter.setPen(QPen(QColor('#10202a'), 1.5))
+            painter.setBrush(QColor('#9aeadc'))
+            painter.drawPolygon(QPolygonF([QPointF(9, 0), QPointF(-5, -5), QPointF(-3, 0), QPointF(-5, 5)]))
 
 
 class MainWindow(QMainWindow):
@@ -960,8 +1093,21 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
         self.scene = Scene(right, hull)
-        self.motion.clearance = self.scene.clearance
-        right_layout.addWidget(self.scene.view, 1)
+        viewport = QWidget(right)
+        layers = QGridLayout(viewport)
+        layers.setContentsMargins(0, 0, 0, 0)
+        layers.addWidget(self.scene.view, 0, 0)
+        self.minimap = MiniMap(viewport)
+        self.current_overlay = label(name='currentOverlay')
+        self.current_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        inset = QHBoxLayout()
+        inset.setContentsMargins(12, 12, 12, 12)
+        inset.addWidget(self.current_overlay, 0, Qt.AlignmentFlag.AlignTop)
+        inset.addStretch(1)
+        inset.addWidget(self.minimap, 0, Qt.AlignmentFlag.AlignTop)
+        layers.addLayout(inset, 0, 0)
+        right_layout.addWidget(viewport, 1)
+        right_layout.addWidget(self.make_current_bar())
         right_layout.addWidget(self.make_track_panel())
         right_layout.addWidget(self.make_scene_status())
         layout.addWidget(right, 1)
@@ -981,13 +1127,49 @@ class MainWindow(QMainWindow):
         self.update_readouts()
         QApplication.instance().installEventFilter(self)
 
+    def make_current_bar(self):
+        bar = QFrame()
+        bar.setObjectName('currentBar')
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(16, 4, 16, 4)
+        row.setSpacing(8)
+        speed_label = label('水流速度', muted=True)
+        self.current_speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.current_speed_slider.setRange(0, round(MAX_CURRENT_SPEED * 100))
+        self.current_speed_slider.setPageStep(5)
+        self.current_speed_slider.setMinimumWidth(100)
+        self.current_speed_slider.setFixedHeight(24)
+        self.current_speed_slider.setAccessibleName('水流速度，每格 0.01 艇长每秒')
+        self.current_speed_slider.setToolTip('拖动滑条调节水平水流。停桨后航行器仍会随水漂移')
+        self.current_speed_value = label()
+        self.show_current_speed(0.)
+        speed_label.setBuddy(self.current_speed_slider)
+        row.addWidget(speed_label)
+        row.addWidget(self.current_speed_slider, 1)
+        row.addWidget(self.current_speed_value)
+        heading_label = label('流向', muted=True)
+        self.current_heading = QSpinBox()
+        self.current_heading.setRange(0, 359)
+        self.current_heading.setWrapping(True)
+        self.current_heading.setSuffix('°')
+        self.current_heading.setAccessibleName('水流方向，度')
+        self.current_heading.setToolTip('沿场景 +X 为 0°，沿 +Y 为 90°，与艇首朝向无关')
+        heading_label.setBuddy(self.current_heading)
+        row.addWidget(heading_label)
+        row.addWidget(self.current_heading)
+        row.addWidget(label('0° 沿 +X，90° 沿 +Y', muted=True))
+        self.current_heading.setKeyboardTracking(False)
+        for field in (self.current_speed_slider, self.current_heading):
+            field.valueChanged.connect(self.set_current)
+        return bar
+
     def make_controls(self):
         panel = QWidget()
         panel.setObjectName('controls')
         panel.setFixedWidth(330)
         contents = QVBoxLayout(panel)
         contents.setContentsMargins(20, 16, 20, 12)
-        contents.setSpacing(7)
+        contents.setSpacing(6)
         contents.addWidget(label('小海龙 · 运动控制', 'heading'))
         contents.addWidget(label('虚拟回环 · 指令与姿态演示', muted=True))
         contents.addSpacing(5)
@@ -995,6 +1177,7 @@ class MainWindow(QMainWindow):
 
         pad = QWidget()
         pad.setObjectName('directionPad')
+        pad.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         grid = QGridLayout(pad)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
@@ -1003,6 +1186,12 @@ class MainWindow(QMainWindow):
             for column, code in enumerate(codes):
                 if code is not None:
                     grid.addWidget(self.make_motion_button(code), row, column)
+        self.hover_button = QPushButton('悬停')
+        self.hover_button.setObjectName('hoverButton')
+        self.hover_button.setCheckable(True)
+        self.hover_button.setToolTip('自动调整至静止并悬停。再次点击、手动操控或按 Esc 可退出')
+        self.hover_button.clicked.connect(self.toggle_hover)
+        grid.addWidget(self.hover_button, 2, 2)
         for column in range(3):
             grid.setColumnStretch(column, 1)
         contents.addWidget(pad)
@@ -1162,7 +1351,8 @@ class MainWindow(QMainWindow):
         self.track_export.setEnabled(bool(self.track) and not recording)
         self.track_slider.setEnabled(len(self.track) > 1 and not recording)
         self.track_events.setEnabled(self.track_events.count() > 1 and not recording)
-        for button in (*self.buttons.values(), self.home_button, self.speed_slider):
+        for button in (*self.buttons.values(), self.home_button, self.hover_button,
+                       self.current_speed_slider, self.current_heading):
             button.setEnabled(not reviewing)
         self.state_heading.setText('回放状态' if reviewing else '实时状态')
 
@@ -1193,7 +1383,7 @@ class MainWindow(QMainWindow):
         ms = max(0, int((now - self.track_start) * 1000))
         if previous:
             changed_boundary = previous.boundary != boundary
-            if not force and not changed_boundary and ms - previous.ms < 100:
+            if not force and not changed_boundary and previous.walls == motion.walls and ms - previous.ms < 100:
                 return
             ms = max(ms, previous.ms + 1)
         else:
@@ -1201,7 +1391,8 @@ class MainWindow(QMainWindow):
         if changed_boundary and boundary and not event:
             event = 'BOUNDARY'
         sample = TrackSample(ms, motion.code, motion.speed, boundary, event, motion.position.copy(),
-                             np.asarray(motion.attitude), motion.velocity.copy(), motion.rpm.copy(), motion.angles.copy())
+                             np.asarray(motion.attitude), motion.velocity.copy(), motion.rpm.copy(), motion.angles.copy(),
+                             motion.current_speed, motion.current_heading, motion.walls)
         self.track.append(sample)
         self.track_dirty = True
         self.add_track_visual(sample)
@@ -1241,6 +1432,7 @@ class MainWindow(QMainWindow):
         if index + 1 < len(self.track) and current.ms < ms and self.track[index + 1].event != 'HOME':
             current = current.interpolate(self.track[index + 1], ms)
         self.replay_sample = current
+        self.show_current_settings(current)
 
     def toggle_playback(self):
         if self.play_origin is not None:
@@ -1257,6 +1449,7 @@ class MainWindow(QMainWindow):
     def stop_playback(self):
         self.replay_sample = None
         self.play_origin = None
+        self.show_current_settings(self.motion)
         self.set_track_time(0)
         self.update_track_controls()
         self.update_readouts()
@@ -1373,6 +1566,10 @@ class MainWindow(QMainWindow):
         self.held_inputs.clear()
         self.apply_command('STOP')
 
+    def toggle_hover(self, enabled):
+        self.held_inputs.clear()
+        self.apply_command('HOVER' if enabled else 'STOP')
+
     def apply_command(self, code):
         if code == self.motion.code:
             return
@@ -1392,8 +1589,9 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, watched, event):
         kind = event.type()
-        if watched is self and kind in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
-            self.stop_controls()
+        if watched is self:
+            if kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowDeactivate and self.motion.code != 'HOVER'):
+                self.stop_controls()
         if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return super().eventFilter(watched, event)
         if not isinstance(watched, QWidget) or watched.window() is not self:
@@ -1425,12 +1623,37 @@ class MainWindow(QMainWindow):
     def set_speed(self, speed):
         self.motion.speed = speed
         self.speed_value.setText(f'{speed}%')
-        if self.motion.code != 'STOP':
+        if self.motion.code not in ('STOP', 'HOVER'):
             self.speed_debounce.start()
 
+    def set_current(self):
+        self.motion.set_current(self.current_speed_slider.value() / 100., self.current_heading.value())
+        self.show_current_speed(self.motion.current_speed)
+        self.capture_track_sample(perf_counter(), force=True)
+        if self.motion.code == 'HOVER':
+            self.update_readouts()
+            self.speed_debounce.start()
+
+    def show_current_speed(self, speed):
+        value = f'{self.locale.toString(speed, "f", 2)} 艇长/s'
+        self.current_speed_value.setText(value)
+        self.current_overlay.setText(f'水流 {value}')
+        self.current_overlay.setVisible(speed > 0.)
+
+    def show_current_settings(self, motion):
+        for field, value in ((self.current_speed_slider, round(motion.current_speed * 100)),
+                             (self.current_heading, motion.current_heading)):
+            if field.value() != value:
+                with QSignalBlocker(field):
+                    field.setValue(value)
+        self.show_current_speed(motion.current_speed)
+
     def send_command(self, code):
-        """唯一的发送入口。在这里把回环通道替换为真实串口。"""
-        speed = 0 if code == 'STOP' else self.motion.speed
+        """唯一的发送入口。HOVER 帧用于本地仿真回环。"""
+        if code == 'HOVER':
+            speed = round(100. * hover_thrust(self.motion.current_speed))
+        else:
+            speed = 0 if code == 'STOP' else self.motion.speed
         frame = command_frame(code, speed)
         self.log_frame('TX', frame)
         self.transport.send(frame)
@@ -1448,12 +1671,25 @@ class MainWindow(QMainWindow):
 
     def update_readouts(self):
         motion = self.display_motion
-        display = ('待机' if motion.code == 'STOP' else
-                   ' + '.join(COMMANDS[action][0] for action in motion.code.split('+')))
+        hovering = motion.code == 'HOVER'
+        if hovering:
+            target_rpm = RPM_LIMIT * hover_thrust(motion.current_speed)
+            adjusting = motion.effective_speed >= .001 or np.max(np.abs(motion.rpm - target_rpm)) >= 2.
+            display = '悬停调整中' if adjusting else '悬停'
+        elif motion.code == 'STOP':
+            display = '待机'
+        else:
+            display = ' + '.join(COMMANDS[action][0] for action in motion.code.split('+'))
+        self.hover_button.setChecked(hovering)
+        self.speed_slider.setEnabled(self.replay_sample is None and not hovering)
         with QSignalBlocker(self.speed_slider):
             self.speed_slider.setValue(motion.speed)
         self.speed_value.setText(f'{motion.speed}%')
-        self.status['当前动作'].setText(display)
+        if hovering:
+            auto_percent = self.locale.toString(round(100. * abs(float(motion.rpm.mean())) / RPM_LIMIT))
+            self.status['当前动作'].setText(f'{display} · 推力 {auto_percent}%')
+        else:
+            self.status['当前动作'].setText(display)
         offset = motion.position - HOME_POSITION
         self.status['位置 X / Y / Z'].setText(' / '.join(
             self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset))
@@ -1492,8 +1728,11 @@ class MainWindow(QMainWindow):
         elif self.replay_sample is None:
             self.motion.advance(dt)
             self.capture_track_sample(now)
+        motion = self.display_motion
+        walls_changed = motion.walls != self.scene.visible_walls
         self.scene.fit_viewport()
-        self.scene.apply_motion(self.display_motion, dt)
+        self.scene.apply_motion(motion, dt)
+        self.minimap.set_motion(motion)
         self.scene.view.render()
         self.frame_count += 1
         end = perf_counter()
@@ -1502,6 +1741,7 @@ class MainWindow(QMainWindow):
             self.fps = self.frame_count / elapsed
             self.frame_count = 0
             self.sample_start = end
+        if walls_changed or elapsed >= .40:
             self.update_readouts()
 
     def closeEvent(self, event):

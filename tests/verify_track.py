@@ -1,4 +1,5 @@
 from importlib.util import module_from_spec, spec_from_file_location
+import csv
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -12,8 +13,8 @@ console = module_from_spec(spec)
 spec.loader.exec_module(console)
 
 import numpy as np
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont, QImage, QPainter
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
 
@@ -37,6 +38,96 @@ scene = window.scene
 assert scene.seabed_enabled
 click = Qt.MouseButton.LeftButton
 assert not window.track_play.isEnabled() and not window.track_export.isEnabled()
+
+slider = window.current_speed_slider
+center_y = slider.height() // 2
+QTest.mousePress(slider, click, pos=QPoint(8, center_y))
+assert slider.isSliderDown()
+QTest.mouseMove(slider, QPoint(slider.width() // 2, center_y), 20)
+assert 0 < slider.value() < slider.maximum()
+assert window.motion.current_speed == slider.value() / 100.
+assert window.current_speed_value.text() == f'{window.motion.current_speed:.2f} 艇长/s'
+wait_for(lambda: scene.flow_actor.GetVisibility())
+first_arrow = np.diff(scene.flow_mesh.points[:2], axis=0)[0]
+assert first_arrow[0] > 0. and first_arrow[1] == 0.
+QTest.mouseRelease(slider, click, pos=QPoint(slider.width() // 2, center_y))
+slider.setValue(slider.maximum())
+window.current_heading.setValue(90)
+wait_for(lambda: scene.flow_setting == (console.MAX_CURRENT_SPEED, 90))
+faster_arrow = np.diff(scene.flow_mesh.points[:2], axis=0)[0]
+np.testing.assert_allclose(faster_arrow[[0, 2]], 0., atol=1e-7)
+assert faster_arrow[1] > first_arrow[0]
+slider.setValue(0)
+wait_for(lambda: not scene.flow_actor.GetVisibility())
+QTest.mouseClick(window.home_button, click)
+
+motion = console.Motion()
+motion.set_current(.20, 90)
+motion.advance(.5)
+np.testing.assert_allclose(motion.position - console.HOME_POSITION, [0., .1, 0.], atol=1e-12)
+assert motion.code == 'STOP' and not motion.rpm.any()
+motion.speed = 100
+motion.set_current(.20, 0)
+motion.position[:] = console.FLIGHT_MAX
+motion.set_command('FWD+UP')
+motion.advance(.1)
+assert motion.walls == ('+X', '+Z')
+assert not motion.velocity.any()
+motion.set_command('BWD')
+for _ in range(10):
+    motion.advance(.1)
+assert motion.position[0] < console.FLIGHT_MAX[0] and not motion.walls
+for heading, face in ((0, '+X'), (90, '+Y'), (180, '-X'), (270, '-Y')):
+    motion.reset_navigation()
+    motion.set_current(.25, heading)
+    for _ in range(130):
+        motion.advance(.1)
+    assert motion.walls == (face,) and motion.effective_speed < 1e-10
+motion.reset_navigation()
+motion.set_current(0., 0)
+motion.set_command('DOWN')
+for _ in range(30):
+    motion.advance(.1)
+assert motion.walls == ('-Z',)
+
+for heading, expected in ((0, .73), (180, .33)):
+    motion.reset_navigation()
+    motion.position[0] = -1.
+    motion.set_current(.20, heading)
+    motion.set_command('FWD')
+    for _ in range(19):
+        motion.advance(.1)
+    np.testing.assert_allclose(motion.velocity[0], expected, atol=.003)
+
+for water_speed in (0., .20, .50):
+    motion = console.Motion()
+    motion.speed = 100
+    motion.set_current(water_speed, 30)
+    motion.set_command('FWD+TURN_R+UP')
+    for _ in range(35):
+        motion.advance(.02)
+    position = motion.position.copy()
+    velocity = motion.velocity.copy()
+    attitude = motion.attitude
+    rpm = motion.rpm.copy()
+    motion.set_command('HOVER')
+    np.testing.assert_array_equal(motion.position, position)
+    np.testing.assert_array_equal(motion.velocity, velocity)
+    np.testing.assert_array_equal(motion.attitude, attitude)
+    np.testing.assert_array_equal(motion.rpm, rpm)
+    motion.advance(.02)
+    assert 0 < np.linalg.norm(motion.velocity - velocity) < .10
+    assert 0 < abs(motion.attitude[1] - attitude[1]) < 3.
+    assert np.max(np.abs(motion.rpm - rpm)) < 200.
+    for _ in range(220):
+        motion.advance(.02)
+    displacement = np.linalg.norm(motion.position - position)
+    assert .005 < displacement < .65, (water_speed, displacement)
+    np.testing.assert_array_equal(motion.velocity, [0., 0., 0.])
+    settled = motion.position.copy()
+    for _ in range(100):
+        motion.advance(.02)
+    np.testing.assert_array_equal(motion.position, settled)
 
 QTest.mouseClick(window.track_record, click)
 assert window.track_start is not None and window.track[0].ms == 0
@@ -92,24 +183,15 @@ follow = window.findChild(QPushButton, 'followToggle')
 QTest.mouseClick(follow, click)
 assert not scene.follow_camera
 QTest.qWait(250)
-if len(sys.argv) > 2:
-    capture = window.grab()
-    rgb = np.ascontiguousarray(view.screenshot(return_img=True))
-    height, width = rgb.shape[:2]
-    image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888)
-    painter = QPainter(capture)
-    rect = view.rect()
-    rect.moveTopLeft(view.mapTo(window, rect.topLeft()))
-    painter.drawImage(rect, image)
-    painter.end()
-    assert capture.save(sys.argv[2])
-
 window.resize(920, 690)
 QTest.qWait(180)
 assert window.size().toTuple() == (920, 690) and window.log.height() >= 48
-for button in (window.track_slider, window.track_events, window.track_export, window.track_live):
+for button in (window.track_slider, window.track_events, window.track_export, window.track_live,
+               slider, window.current_heading, window.minimap, window.hover_button):
     area = button.geometry()
-    assert button.isVisible() and button.parentWidget().rect().contains(area)
+    assert button.isVisible() and button.parentWidget().rect().contains(area), (
+        button.objectName(), button.accessibleName(), area, button.parentWidget().rect(),
+    )
 QTest.mouseClick(window.track_live, click)
 assert window.replay_sample is None and window.state_heading.text() == '实时状态'
 np.testing.assert_array_equal(window.motion.position, live_position)
@@ -124,13 +206,131 @@ with TemporaryDirectory() as directory:
         np.testing.assert_allclose(saved.position, original.position)
         np.testing.assert_allclose(saved.rpm, original.rpm)
         assert (saved.code, saved.event, saved.boundary) == (original.code, original.event, original.boundary)
+        assert saved.walls == original.walls
     assert not window.track_dirty
+    legacy = Path(directory) / 'v0.5.csv'
+    with legacy.open('w', encoding='utf-8', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(console.LEGACY_TRACK_COLUMNS)
+        for sample in loaded:
+            # 还原 v0.5 的水平活动范围，保留旧 CSV 的触限位置。
+            row = list(sample.row()[:len(console.LEGACY_TRACK_COLUMNS)])
+            row[5] /= 2.
+            row[6] /= 2.
+            writer.writerow(row)
+    old = console.read_track_csv(legacy)
+    hit = next(sample for sample in old if sample.event == 'BOUNDARY')
+    assert hit.walls == ('+X',) and not hit.current_speed
     with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(filename), '')):
         QTest.mouseClick(window.track_open, click)
     assert window.track[-1].ms == end_ms and scene.track_marks.GetNumberOfVerts() == 1
 
 QTest.mouseClick(window.track_record, click)
 assert scene.track_line.GetNumberOfLines() == 0 and scene.track_marks.GetNumberOfVerts() == 0
+window.resize(1200, 800)
+QTest.mouseClick(window.home_button, click)
+window.motion.position[0] = console.FLIGHT_MAX[0] - .25
+window.motion.position[1] = -.20
+slider.setValue(20)
+window.current_heading.setValue(30)
+wait_for(lambda: window.motion.position[1] > -.17)
+assert window.motion.code == 'STOP' and not window.motion.rpm.any()
+wait_for(lambda: scene.wall_actors['+X'].GetVisibility())
+assert window.motion.walls == window.minimap.pose[-1] == ('+X',)
+assert window.status['航行边界'].text() == 'X 轴边界'
+assert window.scene_speed.text() == '航速 0.10 艇长/s'
+assert window.current_overlay.isVisible() and window.current_overlay.text() == '水流 0.20 艇长/s'
+x, y = window.motion.position[:2]
+assert x == console.FLIGHT_MAX[0] and window.minimap.map_point(x, y).x() == window.minimap.area.right()
+assert window.motion.velocity[0] == 0 < window.motion.velocity[1]
+capture = window.screen().grabWindow(int(window.winId()))
+if len(sys.argv) > 2:
+    assert capture.save(sys.argv[2])
+map_pixel = window.minimap.mapTo(window, QPoint(20, 35)) * capture.devicePixelRatio()
+map_color = capture.toImage().pixelColor(map_pixel).name()
+assert map_color == '#10202a', (map_pixel, map_color, capture.devicePixelRatio())
+
+QTest.mouseClick(window.hover_button, click)
+assert window.motion.code == 'HOVER' and window.hover_button.isChecked()
+assert not window.speed_slider.isEnabled()
+assert '悬停调整中' in window.status['当前动作'].text()
+wait_for(lambda: '$ACK,HOVER,OK' in window.log.toPlainText())
+if len(sys.argv) > 2:
+    filename = Path(sys.argv[2]).with_name('审核-悬停调整中.png')
+    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
+wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 38%')
+np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .20 / .53)
+hover_position = window.motion.position.copy()
+window.current_heading.setValue(90)
+slider.setValue(50)
+wait_for(lambda: 'TX  $CMD,HOVER,94*' in window.log.toPlainText())
+wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 94%')
+assert np.linalg.norm(window.motion.position - hover_position) < .65
+np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
+np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .50 / .53)
+np.testing.assert_allclose(window.motion.attitude[1], 90., atol=.12)
+if len(sys.argv) > 2:
+    filename = Path(sys.argv[2]).with_name('审核-悬停.png')
+    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
+slider.setValue(0)
+wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 0%')
+assert not window.motion.rpm.any()
+np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
+QTest.keyClick(view, Qt.Key.Key_W)
+assert not window.hover_button.isChecked() and window.motion.code == 'STOP'
+QTest.mouseClick(window.hover_button, click)
+QTest.keyClick(view, Qt.Key.Key_Escape)
+assert not window.hover_button.isChecked() and window.motion.code == 'STOP'
+
+QTest.mouseClick(window.track_record, click)
+with TemporaryDirectory() as directory:
+    filename = Path(directory) / '带水流的航迹.csv'
+    with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(filename), '')):
+        QTest.mouseClick(window.track_export, click)
+    samples = console.read_track_csv(filename)
+    hit = next(sample for sample in samples if sample.event == 'BOUNDARY')
+    assert (hit.current_speed, hit.current_heading, hit.walls) == (.20, 30, ('+X',))
+    assert any(sample.code == 'HOVER' and sample.velocity.any() for sample in samples)
+    hover = next(sample for sample in samples
+                 if sample.code == 'HOVER' and sample.current_speed == .50 and not sample.velocity.any())
+    assert not hover.velocity.any() and hover.current_heading == 90
+    window.seek_track(hover.ms)
+    assert window.hover_button.isChecked() and not window.hover_button.isEnabled()
+    window.seek_track(hit.ms)
+    wait_for(lambda: scene.visible_walls == ('+X',) and window.minimap.pose[:2] == tuple(hit.position[:2]))
+    assert slider.value() == 20 and not slider.isEnabled()
+    live_position = window.motion.position.copy()
+    QTest.mouseClick(window.track_live, click)
+    wait_for(lambda: not scene.visible_walls)
+    assert slider.isEnabled() and slider.value() == 0
+    np.testing.assert_array_equal(window.motion.position, live_position)
+
+QTest.mouseClick(window.home_button, click)
+QTest.mouseClick(follow, click)
+QTest.keyPress(view, Qt.Key.Key_F)
+wait_for(lambda: scene.visible_walls == ('-Z',))
+lower = scene.wall_actors['-Z']
+assert lower.GetVisibility()
+floor = console.FLIGHT_MIN[2]
+assert window.motion.active_boundary == '高度边界'
+bounds = lower.GetBounds()
+np.testing.assert_allclose(bounds, (-2.90, 2.90, -1.80, 1.80, floor, floor))
+assert lower.GetMapper().GetInput().GetNumberOfPolys() == 1
+assert window.motion.velocity[2] == 0.
+window.current_heading.setValue(0)
+slider.setValue(20)
+wait_for(lambda: window.motion.position[0] > .12)
+assert lower.GetVisibility() and window.status['航行边界'].text() == '高度边界'
+assert lower.GetBounds() == bounds and window.motion.position[2] == floor
+if len(sys.argv) > 2:
+    filename = Path(sys.argv[2]).with_name('审核-下潜限位.png')
+    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
+QTest.keyRelease(view, Qt.Key.Key_F)
+QTest.keyPress(view, Qt.Key.Key_R)
+wait_for(lambda: not lower.GetVisibility() and window.motion.position[2] > floor)
+QTest.keyRelease(view, Qt.Key.Key_R)
+
+QTest.mouseClick(window.track_record, click)
 QTest.mouseClick(window.track_record, click)
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Cancel):
     assert not window.close()
@@ -138,4 +338,4 @@ assert window.frame_timer.isActive()
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
     window.close()
 assert not window.frame_timer.isActive()
-print('组合键记录、三维航线、触限跳转、回放隔离、CSV 往返、920×690 布局通过')
+print('悬停及退出、实时推力、扩大后的六面限位、水流、小地图、回放、新旧 CSV 和 920×690 布局通过')
