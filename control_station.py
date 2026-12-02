@@ -78,8 +78,9 @@ import numpy as np
 from PySide6.QtCore import QEvent, QLocale, QObject, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStackedWidget,
+    QVBoxLayout, QWidget,
 )
 
 os.environ['QT_API'] = 'pyside6'
@@ -87,15 +88,19 @@ import pyvista as pv
 from pyvistaqt import QtInteractor
 from vtkmodules.vtkCommonCore import vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
-from vtkmodules.vtkRenderingCore import vtkActor, vtkAssembly, vtkPolyDataMapper
+from vtkmodules.vtkIOImport import vtkGLTFImporter
+from vtkmodules.vtkRenderingCore import vtkActor, vtkAssembly, vtkPolyDataMapper, vtkRenderWindow
 
 
 # ─── 配置常量 ────────────────────────────────────────────────────────
 STL_PATH = APP_DIR / 'assets' / 'vehicle.stl'
+AUV_PATH = APP_DIR / 'assets' / 'auv.glb'
+AUV_LENGTH = .900  # m，仿真位置以艇长为单位，定深面板以米为单位。
 SEABED_PATH = APP_DIR / 'assets' / 'seabed.glb'
 MODEL_FORWARD = (0, 0, 1)
 MODEL_UP = (0, 1, 0)
 WINDOW_TITLE = '航行器运动控制上位机'
+VEHICLE_NAMES = ('小海龙（六桨）', '回转体 AUV')
 
 # 每行给出标定桨心、朝向、半径、所属舷与视觉旋向。前后桨轴各自倾斜约 46°。
 ROTORS = (
@@ -226,6 +231,61 @@ def transform(orientation, position):
 def attitude_matrix(pitch, yaw, roll):
     return (rotation((0, 0, 1), -yaw) @ rotation((0, 1, 0), -pitch)
             @ rotation((1, 0, 0), roll))
+
+
+class AuvModel:
+    """从 GLB 的具名节点取出网格及其原点，保留 Blender 材质和转轴。"""
+
+    def __init__(self, path):
+        if not path.is_file():
+            raise OSError(f'找不到回转体模型 {path}')
+        offscreen = vtkRenderWindow()
+        offscreen.OffScreenRenderingOn()
+        importer = vtkGLTFImporter()
+        importer.SetRenderWindow(offscreen)
+        importer.SetFileName(str(path))
+        if not importer.Update():
+            raise ValueError('无法读取回转体 GLB。')
+        actors = importer.GetImportedActors()
+        tree = importer.GetSceneHierarchy()
+        self.parts = []
+        self.triangle_count = 0
+        self.propeller_center = None
+        bounds = []
+        to_scene = transform(rotation((1, 0, 0), 90.) / AUV_LENGTH, (0., 0., 0.))
+        groups = {'Body': 0, 'Propeller': 1, 'Rudder': 2, 'Elevator': 3}
+        for node in tree.GetChildNodes(0, True):
+            if not tree.HasAttribute(node, 'flat_actor_id'):
+                continue
+            index = tree.GetAttributeOrDefault(node, 'flat_actor_id', -1)
+            name = tree.GetAttributeOrDefault(node, 'parent_node_name', '')
+            group = groups.get(name.split('_', 1)[0])
+            if group is None or not 0 <= index < actors.GetNumberOfItems():
+                raise ValueError(f'GLB 含有无法识别的艇体节点 {name}')
+            actor = actors.GetItemAsObject(index)
+            rest = to_scene @ pv.array_from_vtkmatrix(actor.GetMatrix())
+            actor.SetUserMatrix(pv.vtkmatrix_from_array(rest))
+            self.parts.append((actor, rest, group))
+            bounds.append(np.asarray(actor.GetBounds()).reshape(3, 2))
+            self.triangle_count += actor.GetMapper().GetInput().GetNumberOfCells()
+            if name == 'Propeller_Hub':
+                self.propeller_center = rest[:3, 3].copy()
+        if {group for _, _, group in self.parts} != set(groups.values()) or self.propeller_center is None:
+            raise ValueError('GLB 缺少艇身、主桨或舵面。')
+        bounds = np.array(bounds)
+        self.bounds = np.column_stack((bounds[:, :, 0].min(axis=0), bounds[:, :, 1].max(axis=0)))
+
+    def add_to(self, renderer):
+        for actor, _, _ in self.parts:
+            renderer.AddActor(actor)
+
+    def apply_pose(self, pose, angles):
+        propeller, rudder, elevator = angles
+        turns = (np.eye(3), rotation((1, 0, 0), propeller),
+                 rotation((0, 0, 1), rudder), rotation((0, 1, 0), elevator))
+        for actor, rest, group in self.parts:
+            local = transform(turns[group] @ rest[:3, :3], rest[:3, 3])
+            actor.SetUserMatrix(pv.vtkmatrix_from_array(pose @ local))
 
 
 # ─── 转子生成 ────────────────────────────────────────────────────────
@@ -446,13 +506,69 @@ class Motion:
         self.rpm[(ratios == 0) & (np.abs(self.rpm) < .5)] = 0.
 
 
-# ─── 3D 场景 ─────────────────────────────────────────────────────────
+class AuvMotion(Motion):
+    max_rudder = 25.
+    max_elevator = 20.
+    steerage_speed = .18  # 艇长/s，对水速度，低于此值暂停定向与定深修正。
+
+    def __init__(self):
+        super().__init__()
+        self.rpm = np.zeros(1)
+        self.angles = np.zeros(3)  # 主桨转角、方向舵角、升降舵角
+        self.target_heading = self.target_depth = 0.
+        self.water_speed = 0.
+
+    def reset_navigation(self):
+        super().reset_navigation()
+        self.propulsion_velocity.fill(0.)
+        self.yaw_rate = 0.
+        self.angles.fill(0.)
+        self.water_speed = 0.
+
+    def set_command(self, code):
+        self.code = code
+        self.actions = () if code in ('STOP', 'CRUISE') else tuple(code.split('+'))
+        if code == 'STOP':
+            self.rpm.fill(0.)
+            self.angles[1:] = 0.
+
+    def advance(self, dt):
+        cruise = self.code == 'CRUISE'
+        throttle = self.speed / 100. if cruise or 'FWD' in self.actions else 0.
+        self.rpm[0] += (throttle * RPM_LIMIT - self.rpm[0]) * -math.expm1(-dt / .28)
+        self.angles[0] = (self.angles[0] + self.rpm[0] * 6. * dt * .15) % 360.
+        rudder = self.max_rudder * (int('TURN_R' in self.actions) - int('TURN_L' in self.actions))
+        elevator = self.max_elevator * (int('UP' in self.actions) - int('DOWN' in self.actions))
+        pitch, yaw, _ = self.attitude
+        depth = (HOME_POSITION[2] - self.position[2]) * AUV_LENGTH
+        flow = self.water_speed
+        if cruise and flow >= self.steerage_speed:
+            heading_error = (self.target_heading - yaw + 180.) % 360. - 180.
+            pitch_target = np.clip(100. * (depth - self.target_depth), -16., 16.)
+            rudder = np.clip(1.8 * heading_error - .35 * self.yaw_rate, -self.max_rudder, self.max_rudder)
+            elevator = np.clip(1.5 * (pitch_target - pitch), -self.max_elevator, self.max_elevator)
+        self.angles[1:] += (np.array((rudder, elevator)) - self.angles[1:]) * -math.expm1(-dt / .14)
+        # ponytail: 运动学仿真用对水速度平方估算舵效。实测标定后可换水动力系数。
+        effectiveness = min(1., (flow / .40) ** 2)
+        response = -math.expm1(-dt / .58)
+        self.yaw_rate += (1.4 * self.angles[1] * effectiveness - self.yaw_rate) * response
+        self.yaw = (self.yaw + self.yaw_rate * dt + 180.) % 360. - 180.
+        self.pitch += (1.15 * self.angles[2] * effectiveness - self.pitch) * response
+        forward = attitude_matrix(*self.attitude)[:, 0]
+        target_speed = TRAVEL_SPEED['FWD'] * math.sqrt(self.rpm[0] / RPM_LIMIT)
+        self.move(target_speed * forward, dt, -math.expm1(-dt / .72))
+        self.water_speed = float(np.linalg.norm(self.propulsion_velocity))
+
+
+# ─── 航迹与回放 ────────────────────────────────────────────────────────
 LEGACY_TRACK_COLUMNS = ('time_ms', 'command', 'speed_setting_pct', 'boundary', 'event',
                  'x_hull_length', 'y_hull_length', 'z_hull_length',
                  'pitch_deg', 'yaw_deg', 'roll_deg', 'vx_hull_length_s', 'vy_hull_length_s', 'vz_hull_length_s',
                  'stern_right_rpm', 'stern_left_rpm', 'mid_right_rpm', 'mid_left_rpm', 'bow_right_rpm', 'bow_left_rpm',
                  'stern_right_deg', 'stern_left_deg', 'mid_right_deg', 'mid_left_deg', 'bow_right_deg', 'bow_left_deg')
 TRACK_COLUMNS = (*LEGACY_TRACK_COLUMNS, 'current_speed_hull_length_s', 'current_heading_deg', 'wall_faces')
+AUV_TRACK_COLUMNS = (*LEGACY_TRACK_COLUMNS[:14], 'auv_propeller_rpm', 'propeller_deg',
+                     'rudder_deg', 'elevator_deg', 'water_speed_hull_length_s', *TRACK_COLUMNS[-3:])
 
 
 @dataclass(frozen=True)
@@ -470,36 +586,43 @@ class TrackSample:
     current_speed: float = 0.
     current_heading: int = 0
     walls: tuple = ()
+    water_speed: float | None = None
 
     @property
     def effective_speed(self):
         return float(np.linalg.norm(self.velocity))
 
     def row(self):
+        water_speed = () if self.water_speed is None else (self.water_speed,)
         return (self.ms, self.code, self.speed, self.boundary, self.event, *(self.position - HOME_POSITION),
-                *self.attitude, *self.velocity, *self.rpm, *self.angles,
+                *self.attitude, *self.velocity, *self.rpm, *self.angles, *water_speed,
                 self.current_speed, self.current_heading, ' '.join(self.walls))
 
     def interpolate(self, later, ms):
         fraction = (ms - self.ms) / (later.ms - self.ms)
         angle_delta = (later.attitude - self.attitude + 180.) % 360. - 180.
         rotor_delta = (later.angles - self.angles + 180.) % 360. - 180.
+        water_speed = None if self.water_speed is None else self.water_speed + fraction * (
+            later.water_speed - self.water_speed)
         return TrackSample(ms, self.code, self.speed, self.boundary, self.event,
                            self.position + fraction * (later.position - self.position),
                            (self.attitude + fraction * angle_delta + 180.) % 360. - 180.,
                            self.velocity + fraction * (later.velocity - self.velocity),
                            self.rpm + fraction * (later.rpm - self.rpm), self.angles + fraction * rotor_delta,
-                           self.current_speed, self.current_heading, self.walls)
+                           self.current_speed, self.current_heading, self.walls, water_speed)
 
 
-def read_track_csv(path):
+def read_track_csv(path, auv=False):
     samples = []
     with path.open(encoding='utf-8-sig', newline='') as file:
         reader = csv.reader(file, strict=True)
         columns = tuple(next(reader, ()))
-        if columns not in (TRACK_COLUMNS, LEGACY_TRACK_COLUMNS):
-            raise ValueError('CSV 列名与上位机的航迹格式不匹配。')
+        allowed_columns = (AUV_TRACK_COLUMNS,) if auv else (TRACK_COLUMNS, LEGACY_TRACK_COLUMNS)
+        if columns not in allowed_columns:
+            raise ValueError('CSV 航迹格式与当前艇型不匹配。')
         legacy = columns == LEGACY_TRACK_COLUMNS
+        rpm_end = 10 if auv else 15
+        modes = ('STOP', 'CRUISE') if auv else ('STOP', 'HOVER')
         previous_ms = -1
         for row in reader:
             try:
@@ -508,7 +631,7 @@ def read_track_csv(path):
                 ms, speed = int(row[0]), int(row[2])
                 code, boundary, event = row[1], row[3], row[4]
                 axes = [ACTION_AXIS.get(action) for action in code.split('+')]
-                values = np.asarray(row[5:len(LEGACY_TRACK_COLUMNS)], dtype=float)
+                values = np.asarray(row[5:None if legacy else -3], dtype=float)
                 current_speed, current_heading, walls = 0., 0, ()
                 if not legacy:
                     current_speed, current_heading = float(row[-3]), int(row[-2])
@@ -520,9 +643,12 @@ def read_track_csv(path):
                 if (not previous_ms < ms <= 2_147_483_647 or (not samples and ms != 0)
                         or not 10 <= speed <= 100 or event not in ('', 'BOUNDARY', 'HOME')
                         or boundary not in ('', *AXIS_LIMITS, SEABED_LIMIT) or (event == 'BOUNDARY' and not boundary)
-                        or (code not in ('STOP', 'HOVER') and (None in axes or len(set(axes)) != len(axes)))
+                        or (code not in modes and (None in axes or len(set(axes)) != len(axes)))
+                        or (auv and ('BWD' in code.split('+') or values[9] < 0.
+                                    or not 0. <= values[13] <= TRAVEL_SPEED['FWD'] + 1e-6
+                                    or np.any(np.abs(values[11:13]) > (AuvMotion.max_rudder, AuvMotion.max_elevator))))
                         or not np.isfinite(values).all() or np.any(np.abs(values[6:9]) > speed_limit + 1e-6)
-                        or np.any(np.abs(values[9:15]) > RPM_LIMIT + .01)):
+                        or np.any(np.abs(values[9:rpm_end]) > RPM_LIMIT + .01)):
                     raise ValueError
                 position = values[:3] + HOME_POSITION
                 if np.any(position < FLIGHT_MIN - 1e-6) or np.any(position > FLIGHT_MAX + 1e-6):
@@ -537,9 +663,15 @@ def read_track_csv(path):
                             break
             except (ValueError, OverflowError) as error:
                 raise ValueError(f'第 {reader.line_num} 行含有无效的航迹数据。') from error
+            angles = values[rpm_end:13 if auv else None]
+            if auv:
+                angles[0] %= 360.
+            else:
+                angles %= 360.
             samples.append(TrackSample(ms, code, speed, boundary, event, position,
-                                       (values[3:6] + 180.) % 360. - 180., values[6:9], values[9:15],
-                                       values[15:21] % 360., current_speed, current_heading, walls))
+                                       (values[3:6] + 180.) % 360. - 180., values[6:9],
+                                       values[9:rpm_end], angles, current_speed, current_heading, walls,
+                                       float(values[13]) if auv else None))
             previous_ms = ms
     if not samples:
         raise ValueError('CSV 中没有航迹记录。')
@@ -554,8 +686,9 @@ def line_mesh(segments):
     return pv.PolyData(np.asarray(segments, dtype=np.float32).reshape(-1, 3), lines=lines.ravel())
 
 
+# ─── 3D 场景 ──────────────────────────────────────────────────────────
 class Scene:
-    def __init__(self, parent, hull):
+    def __init__(self, parent, hull, auv_model=None):
         self.view = QtInteractor(parent, auto_update=False, multi_samples=0,
                                  lighting='none', border=False)
         self.view.setToolTip('拖动旋转，滚轮缩放，中键拖动平移')
@@ -564,9 +697,15 @@ class Scene:
         self.view.render_window.SetMultiSamples(0)
         self.view.render_window.SetUseSRGBColorSpace(True)
         self.flight_xy = np.maximum(np.abs(FLIGHT_MIN[:2]), np.abs(FLIGHT_MAX[:2]))
-        hull_radius = float(np.linalg.norm(hull.points[:, :2], axis=1).max())
+        self.auv_model = auv_model
+        if auv_model is None:
+            hull_radius = float(np.linalg.norm(hull.points[:, :2], axis=1).max())
+            hull_bottom = float(hull.bounds.z_min)
+        else:
+            hull_radius = float(np.linalg.norm(np.abs(auv_model.bounds[:2]).max(axis=1)))
+            hull_bottom = float(auv_model.bounds[2, 0])
         self.fixed_view_span = float(np.linalg.norm(self.flight_xy)) + hull_radius + .09
-        self.floor = float(hull.bounds.z_min) + FLIGHT_MIN[2] - .055
+        self.floor = hull_bottom + FLIGHT_MIN[2] - .055
         self.seabed = None
         self.water_fog = []
         self.seabed_enabled = False
@@ -575,24 +714,31 @@ class Scene:
         self.shadows = self.add_floor()
         self.wall_actors = self.add_boundary_walls()
         self.visible_walls = ()
-        self.hull = self.view.add_mesh(hull, color='#92b1c0', ambient=.11, diffuse=.86,
-                                       specular=.20, specular_power=34, smooth_shading=False,
-                                       reset_camera=False, render=False)
-        # 渲染器插值已有的点法线，无需再次运行曲面平滑过滤。
-        self.hull.prop.interpolation = 'Phong'
-        meshes = {radius: make_rotor(radius) for radius in {rotor[2] for rotor in ROTORS}}
+        self.hull = None
         self.rotors = []
+        if auv_model is None:
+            self.hull = self.view.add_mesh(hull, color='#92b1c0', ambient=.11, diffuse=.86,
+                                           specular=.20, specular_power=34, smooth_shading=False,
+                                           reset_camera=False, render=False)
+            # 渲染器插值已有的点法线，无需再次运行曲面平滑过滤。
+            self.hull.prop.interpolation = 'Phong'
+            meshes = {radius: make_rotor(radius) for radius in {rotor[2] for rotor in ROTORS}}
+            for i, (_, _, radius, _, _) in enumerate(ROTORS, 1):
+                actor = self.view.add_mesh(meshes[radius], color='#72dfce', ambient=.12,
+                                           diffuse=.85, specular=.26, specular_power=24,
+                                           smooth_shading=False, reset_camera=False, render=False,
+                                           name=f'桨组 {i}')
+                actor.prop.interpolation = 'Phong'
+                self.rotors.append(actor)
+            self.rotor_mounts = [transform(align_rotor(axis), center) for center, axis, *_ in ROTORS]
+        else:
+            auv_model.add_to(self.view.renderer)
+            self.rotor_mounts = [transform(np.eye(3), auv_model.propeller_center)]
         self.thrust_arrows = []
         arrow_mesh = pv.Arrow(direction=(1, 0, 0), tip_length=.32,
                               tip_radius=.013, shaft_radius=.0045)
-        for center, axis, radius, _, _ in ROTORS:
-            actor = self.view.add_mesh(meshes[radius], color='#72dfce', ambient=.12,
-                                       diffuse=.85, specular=.26, specular_power=24,
-                                       smooth_shading=False, reset_camera=False, render=False,
-                                       name=f'桨组 {len(self.rotors) + 1}')
-            actor.prop.interpolation = 'Phong'
-            self.rotors.append((actor, align_rotor(axis), np.asarray(center)))
-            arrow = self.view.add_mesh(arrow_mesh, name=f'推力 {len(self.rotors)}',
+        for i in range(1, len(self.rotor_mounts) + 1):
+            arrow = self.view.add_mesh(arrow_mesh, name=f'推力 {i}',
                                        color=THRUST_COLOR, lighting=False, pickable=False,
                                        reset_camera=False, render=False)
             arrow.SetVisibility(False)
@@ -958,10 +1104,14 @@ class Scene:
             self.pan_camera(self.camera_anchor + (motion.position - self.camera_anchor) * blend)
         attitude = attitude_matrix(pitch, yaw, roll)
         hull_pose = transform(attitude, motion.position)
-        self.hull.user_matrix = hull_pose
-        for i, (actor, alignment, center) in enumerate(self.rotors):
-            mount = hull_pose @ transform(alignment, center)
-            actor.user_matrix = mount @ transform(rotation((1, 0, 0), motion.angles[i]), (0, 0, 0))
+        if self.auv_model is None:
+            self.hull.user_matrix = hull_pose
+        else:
+            self.auv_model.apply_pose(hull_pose, motion.angles)
+        for i, local_mount in enumerate(self.rotor_mounts):
+            mount = hull_pose @ local_mount
+            if self.auv_model is None:
+                self.rotors[i].user_matrix = mount @ transform(rotation((1, 0, 0), motion.angles[i]), (0, 0, 0))
             arrow = self.thrust_arrows[i]
             rpm = float(motion.rpm[i])
             arrow.SetVisibility(abs(rpm) >= 5.)
@@ -970,7 +1120,7 @@ class Scene:
                 sign = math.copysign(1., rpm)
                 length = .04 + .14 * abs(rpm) / RPM_LIMIT
                 glyph = np.diag((sign * length, sign, 1., 1.))
-                glyph[0, 3] = sign * .052
+                glyph[0, 3] = -length - .025 if self.auv_model else sign * .052
                 arrow.user_matrix = mount @ glyph
         for shadow in self.shadows:
             shadow.position = (*motion.position[:2], 0.)
@@ -1038,7 +1188,7 @@ class LoopbackTransport(QObject):
             speeds = range(0, 101) if code == 'HOVER' else range(10, 101)
             valid_speed = int(speed) == 0 if code == 'STOP' else int(speed) in speeds
             axes = [ACTION_AXIS.get(action) for action in code.split('+')]
-            valid_code = code in ('STOP', 'HOVER') or (None not in axes and len(set(axes)) == len(axes))
+            valid_code = code in ('STOP', 'HOVER', 'CRUISE') or (None not in axes and len(set(axes)) == len(axes))
             valid = valid_code and valid_speed and crc8(body.encode('ascii')) == int(checksum, 16)
             reply = f'$ACK,{code},{"OK" if valid else "ERR"}'
         else:
@@ -1054,7 +1204,6 @@ QWidget { background: #14232c; color: #dce8ee; font-size: 13px; }
 QWidget#controls { background: #172832; border-right: 1px solid #2f424e; }
 QWidget#controls QLabel, QWidget#controls QWidget#directionPad,
 QWidget#controls QWidget#heavePad { background: transparent; }
-QLabel#heading { font-size: 19px; font-weight: 600; color: #f1f7f9; }
 QLabel#section { font-size: 14px; font-weight: 600; color: #eaf3f6; }
 QLabel[muted="true"] { color: #a6b9c3; }
 QLabel#speedValue { color: #9aeadc; font-size: 16px; font-weight: 600; }
@@ -1081,10 +1230,11 @@ QFrame#trackPanel, QFrame#currentBar { background: #152630; border-top: 1px soli
 QFrame#trackPanel QLabel, QFrame#currentBar QLabel { background: transparent; }
 QLabel#currentOverlay { background: #152630; color: white; border: 1px solid #4d6772;
                         border-radius: 6px; padding: 4px 8px; }
-QFrame#sceneStatus QComboBox, QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox {
+QFrame#sceneStatus QComboBox, QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox,
+QComboBox#vehicleSelector {
                              background: #223742; border: 1px solid #3b525e;
                              border-radius: 6px; padding: 0 8px; min-height: 24px; }
-QFrame#sceneStatus QComboBox:focus, QFrame#trackPanel QComboBox:focus,
+QFrame#sceneStatus QComboBox:focus, QFrame#trackPanel QComboBox:focus, QComboBox#vehicleSelector:focus,
 QFrame#currentBar QAbstractSpinBox:focus { border-color: #b1eefa; }
 QPushButton#seabedToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
     min-height: 22px; max-height: 24px; padding: 0 8px;
@@ -1157,15 +1307,12 @@ class MiniMap(QWidget):
             painter.drawPolygon(QPolygonF([QPointF(9, 0), QPointF(-5, -5), QPointF(-3, 0), QPointF(-5, 5)]))
 
 
-class MainWindow(QMainWindow):
-    def __init__(self, model_path=STL_PATH):
+class StationPanel(QWidget):
+    def __init__(self, model_path=None, *, auv=False):
         super().__init__()
-        self.setWindowTitle(WINDOW_TITLE)
-        self.resize(1200, 800)
-        self.setMinimumSize(920, 690)
-        self.setStyleSheet(STYLE)
+        self.auv = auv
         self.locale = QLocale('zh_CN')
-        self.motion = Motion()
+        self.motion = AuvMotion() if auv else Motion()
         self.transport = LoopbackTransport(self)
         self.speed_debounce = QTimer(self, interval=250, singleShot=True)
         self.speed_debounce.timeout.connect(lambda: self.send_command(self.motion.code))
@@ -1177,19 +1324,21 @@ class MainWindow(QMainWindow):
         self.replay_sample = None
         self.play_origin = None
 
-        container = QWidget(self)
-        self.setCentralWidget(container)
-        layout = QHBoxLayout(container)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.make_controls())
 
-        hull, self.triangle_count = normalized_hull(model_path)
+        auv_model = AuvModel(model_path or AUV_PATH) if auv else None
+        if auv_model is None:
+            hull, self.triangle_count = normalized_hull(model_path or STL_PATH)
+        else:
+            hull, self.triangle_count = None, auv_model.triangle_count
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
-        self.scene = Scene(right, hull)
+        self.scene = Scene(right, hull, auv_model)
         viewport = QWidget(right)
         layers = QGridLayout(viewport)
         layers.setContentsMargins(0, 0, 0, 0)
@@ -1267,10 +1416,20 @@ class MainWindow(QMainWindow):
         contents = QVBoxLayout(panel)
         contents.setContentsMargins(20, 16, 20, 12)
         contents.setSpacing(6)
-        contents.addWidget(label('小海龙 · 运动控制', 'heading'))
-        contents.addWidget(label('虚拟回环 · 指令与姿态演示', muted=True))
+        vehicle_row = QHBoxLayout()
+        vehicle_label = label('航行器', 'section')
+        self.vehicle_selector = QComboBox()
+        self.vehicle_selector.setObjectName('vehicleSelector')
+        self.vehicle_selector.setAccessibleName('选择航行器')
+        self.vehicle_selector.addItems(VEHICLE_NAMES)
+        self.vehicle_selector.setCurrentIndex(int(self.auv))
+        vehicle_label.setBuddy(self.vehicle_selector)
+        vehicle_row.addWidget(vehicle_label)
+        vehicle_row.addWidget(self.vehicle_selector, 1)
+        contents.addLayout(vehicle_row)
+        contents.addWidget(label('单桨与十字尾舵 · 仿真' if self.auv else '虚拟回环 · 指令与姿态演示', muted=True))
         contents.addSpacing(5)
-        contents.addWidget(label('前后与转向', 'section'))
+        contents.addWidget(label('推进与转向' if self.auv else '前后与转向', 'section'))
 
         pad = QWidget()
         pad.setObjectName('directionPad')
@@ -1278,17 +1437,22 @@ class MainWindow(QMainWindow):
         grid = QGridLayout(pad)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(8)
-        directions = ((None, 'FWD', None), ('TURN_L', 'STOP', 'TURN_R'), (None, 'BWD', None))
+        if self.auv:
+            directions = (('FWD', 'STOP', 'BWD'), ('TURN_L', None, 'TURN_R'))
+        else:
+            directions = ((None, 'FWD', None), ('TURN_L', 'STOP', 'TURN_R'), (None, 'BWD', None))
         for row, codes in enumerate(directions):
             for column, code in enumerate(codes):
                 if code is not None:
                     grid.addWidget(self.make_motion_button(code), row, column)
-        self.hover_button = QPushButton('悬停')
+        self.hover_button = QPushButton('巡航' if self.auv else '悬停')
         self.hover_button.setObjectName('hoverButton')
         self.hover_button.setCheckable(True)
-        self.hover_button.setToolTip('自动调整至静止并悬停。再次点击、手动操控或按 Esc 可退出')
+        self.hover_button.setToolTip('按设定油门航行并跟踪航向和深度。手动操控或按 Esc 退出' if self.auv else
+                                    '自动调整至静止并悬停。再次点击、手动操控或按 Esc 可退出')
         self.hover_button.clicked.connect(self.toggle_hover)
-        grid.addWidget(self.hover_button, 2, 2)
+        mode_cell = (1, 1) if self.auv else (2, 2)
+        grid.addWidget(self.hover_button, *mode_cell)
         for column in range(3):
             grid.setColumnStretch(column, 1)
         contents.addWidget(pad)
@@ -1306,7 +1470,7 @@ class MainWindow(QMainWindow):
         contents.addSpacing(6)
 
         speed_row = QHBoxLayout()
-        speed_row.addWidget(label('指令速度', 'section'))
+        speed_row.addWidget(label('主桨油门' if self.auv else '指令速度', 'section'))
         self.speed_value = label(f'{self.motion.speed}%', 'speedValue')
         speed_row.addWidget(self.speed_value, 0, Qt.AlignmentFlag.AlignRight)
         contents.addLayout(speed_row)
@@ -1314,13 +1478,17 @@ class MainWindow(QMainWindow):
         self.speed_slider.setRange(10, 100)
         self.speed_slider.setValue(self.motion.speed)
         self.speed_slider.setFixedHeight(24)
-        self.speed_slider.setAccessibleName('指令速度，百分比')
+        self.speed_slider.setAccessibleName('主桨油门，百分比' if self.auv else '指令速度，百分比')
         self.speed_slider.valueChanged.connect(self.set_speed)
         contents.addWidget(self.speed_slider)
-        endpoints = QHBoxLayout()
-        endpoints.addWidget(label('10%', muted=True))
-        endpoints.addWidget(label('100%', muted=True), 0, Qt.AlignmentFlag.AlignRight)
-        contents.addLayout(endpoints)
+        if self.auv:
+            self.speed_slider.setToolTip('主桨油门范围 10%–100%')
+            contents.addLayout(self.make_cruise_targets())
+        else:
+            endpoints = QHBoxLayout()
+            endpoints.addWidget(label('10%', muted=True))
+            endpoints.addWidget(label('100%', muted=True), 0, Qt.AlignmentFlag.AlignRight)
+            contents.addLayout(endpoints)
 
         line = QFrame()
         line.setObjectName('line')
@@ -1332,8 +1500,10 @@ class MainWindow(QMainWindow):
         table.setVerticalSpacing(4)
         table.setColumnStretch(1, 1)
         self.status = {}
-        for row, name in enumerate(('当前动作', '位置 X / Y / Z', '航行边界', '首桨 · 左 / 右',
-                                    '中桨 · 左 / 右', '尾桨 · 左 / 右', '俯仰 / 偏航 / 横滚', '渲染帧率')):
+        outputs = ('主桨转速', '方向舵 / 升降舵', '航向 / 相对深度') if self.auv else (
+            '首桨 · 左 / 右', '中桨 · 左 / 右', '尾桨 · 左 / 右')
+        for row, name in enumerate(('当前动作', '位置 X / Y / Z', '航行边界', *outputs,
+                                    '俯仰 / 偏航 / 横滚', '渲染帧率')):
             table.addWidget(label(name, muted=True), row, 0)
             value = label(name='statusValue')
             table.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
@@ -1352,7 +1522,7 @@ class MainWindow(QMainWindow):
         self.log.setMinimumHeight(48)
         contents.addWidget(self.log, 1)
         footer = QHBoxLayout()
-        footer.addWidget(label('松开停止对应动作 · Esc 停机', muted=True))
+        footer.addWidget(label('S 停桨滑行 · Esc 停机' if self.auv else '松开停止对应动作 · Esc 停机', muted=True))
         footer.addStretch(1)
         self.home_button = QPushButton('回起点')
         self.home_button.setObjectName('homeButton')
@@ -1362,14 +1532,42 @@ class MainWindow(QMainWindow):
         contents.addLayout(footer)
         return panel
 
+    def make_cruise_targets(self):
+        row = QGridLayout()
+        self.target_heading = QSpinBox()
+        self.target_heading.setRange(0, 359)
+        self.target_heading.setWrapping(True)
+        self.target_heading.setSuffix('°')
+        self.target_depth = QDoubleSpinBox()
+        self.target_depth.setRange((HOME_POSITION[2] - FLIGHT_MAX[2]) * AUV_LENGTH,
+                                   (HOME_POSITION[2] - FLIGHT_MIN[2]) * AUV_LENGTH)
+        self.target_depth.setDecimals(2)
+        self.target_depth.setSingleStep(.05)
+        self.target_depth.setSuffix(' m')
+        self.target_depth.setToolTip('以起点为零，向下为正')
+        for column, (name, field, attribute) in enumerate((
+                ('目标航向', self.target_heading, 'target_heading'),
+                ('目标深度', self.target_depth, 'target_depth'))):
+            title = label(name, muted=True)
+            title.setBuddy(field)
+            field.setAccessibleName(name)
+            field.valueChanged.connect(lambda value, key=attribute: setattr(self.motion, key, value))
+            row.addWidget(title, 0, column)
+            row.addWidget(field, 1, column)
+        return row
+
     def make_motion_button(self, code):
         name, key, *_ = COMMANDS[code]
+        coast = self.auv and code == 'BWD'
+        if coast:
+            name = '停桨'
         keys = f'{key} / {EXTRA_KEYS[code][1]}' if code in EXTRA_KEYS else key
         button = QPushButton(f'{name}  {keys}')
         button.setAccessibleName(f'{name}（快捷键 {keys}）')
-        button.setToolTip(f'{name}（{keys}）' if code == 'STOP' else f'按住{name}（{keys}），松开停止')
-        button.setProperty('stop', code == 'STOP')
-        if code == 'STOP':
+        immediate = coast or code == 'STOP'
+        button.setToolTip(f'{name}（{keys}）' if immediate else f'按住{name}（{keys}），松开停止')
+        button.setProperty('stop', immediate)
+        if immediate:
             button.pressed.connect(self.stop_controls)
         else:
             button.pressed.connect(lambda: self.press_control(('mouse', code), code))
@@ -1451,6 +1649,9 @@ class MainWindow(QMainWindow):
         for button in (*self.buttons.values(), self.home_button, self.hover_button,
                        self.current_speed_slider, self.current_heading):
             button.setEnabled(not reviewing)
+        if self.auv:
+            self.target_heading.setEnabled(not reviewing)
+            self.target_depth.setEnabled(not reviewing)
         self.state_heading.setText('回放状态' if reviewing else '实时状态')
 
     def replace_track(self, samples):
@@ -1489,7 +1690,8 @@ class MainWindow(QMainWindow):
             event = 'BOUNDARY'
         sample = TrackSample(ms, motion.code, motion.speed, boundary, event, motion.position.copy(),
                              np.asarray(motion.attitude), motion.velocity.copy(), motion.rpm.copy(), motion.angles.copy(),
-                             motion.current_speed, motion.current_heading, motion.walls)
+                             motion.current_speed, motion.current_heading, motion.walls,
+                             motion.water_speed if self.auv else None)
         self.track.append(sample)
         self.track_dirty = True
         self.add_track_visual(sample)
@@ -1559,7 +1761,8 @@ class MainWindow(QMainWindow):
         if not self.track_dirty:
             return True
         buttons = QMessageBox.StandardButton
-        choice = QMessageBox.question(self, '保存航迹', '当前航迹尚未导出。要先保存吗？',
+        choice = QMessageBox.question(self.window(), '保存航迹',
+                                      f'{VEHICLE_NAMES[self.auv]}的航迹尚未导出。要先保存吗？',
                                       buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
         return choice == buttons.Discard or (choice == buttons.Save and self.export_track())
 
@@ -1568,7 +1771,7 @@ class MainWindow(QMainWindow):
         if not filename:
             return
         try:
-            samples = read_track_csv(Path(filename))
+            samples = read_track_csv(Path(filename), auv=self.auv)
         except (OSError, ValueError, csv.Error) as error:
             QMessageBox.warning(self, '无法打开航迹', str(error))
             return
@@ -1576,14 +1779,16 @@ class MainWindow(QMainWindow):
             self.replace_track(samples)
 
     def export_track(self):
-        name = f'小海龙航迹_{datetime.now():%Y%m%d_%H%M%S}.csv'
-        filename, _ = QFileDialog.getSaveFileName(self, '导出航迹', name, '航迹 CSV (*.csv)')
+        vehicle = '回转体AUV' if self.auv else '小海龙'
+        name = f'{vehicle}航迹_{datetime.now():%Y%m%d_%H%M%S}.csv'
+        parent = self.window()
+        filename, _ = QFileDialog.getSaveFileName(parent, '导出航迹', name, '航迹 CSV (*.csv)')
         if not filename:
             return False
         destination = Path(filename)
         if not destination.suffix:
             destination = destination.with_suffix('.csv')
-            if destination.exists() and QMessageBox.question(self, '覆盖航迹', f'要替换 {destination.name} 吗？',
+        if destination.exists() and QMessageBox.question(parent, '覆盖航迹', f'要替换 {destination.name} 吗？',
                                                             defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return False
         temporary = None
@@ -1591,11 +1796,11 @@ class MainWindow(QMainWindow):
             with NamedTemporaryFile('w', dir=destination.parent, encoding='utf-8-sig', newline='', delete=False) as file:
                 temporary = Path(file.name)
                 writer = csv.writer(file)
-                writer.writerow(TRACK_COLUMNS)
+                writer.writerow(AUV_TRACK_COLUMNS if self.auv else TRACK_COLUMNS)
                 writer.writerows(sample.row() for sample in self.track)
             temporary.replace(destination)
         except (OSError, csv.Error) as error:
-            QMessageBox.warning(self, '无法导出航迹', str(error))
+            QMessageBox.warning(parent, '无法导出航迹', str(error))
             return False
         finally:
             if temporary:
@@ -1616,7 +1821,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self.scene_command)
         row.addWidget(self.scene_speed)
         legend = label('→ 仿真推力', 'thrustLegend')
-        legend.setToolTip('箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
+        legend.setToolTip('箭头沿尾桨轴线，长度随仿真转速变化' if self.auv else
+                          '箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
         row.addWidget(legend)
         row.addStretch(1)
         self.camera_selector = QComboBox()
@@ -1651,6 +1857,9 @@ class MainWindow(QMainWindow):
 
     def press_control(self, source, code):
         if self.replay_sample is None and source not in self.held_inputs:
+            if self.auv and code == 'BWD':
+                self.stop_controls()
+                return
             self.held_inputs[source] = code
             self.apply_held_controls()
 
@@ -1670,7 +1879,8 @@ class MainWindow(QMainWindow):
 
     def toggle_hover(self, enabled):
         self.held_inputs.clear()
-        self.apply_command('HOVER' if enabled else 'STOP')
+        mode = 'CRUISE' if self.auv else 'HOVER'
+        self.apply_command(mode if enabled else 'STOP')
 
     def apply_command(self, code):
         if code == self.motion.code:
@@ -1690,6 +1900,8 @@ class MainWindow(QMainWindow):
         self.send_command(code)
 
     def eventFilter(self, watched, event):
+        if not self.isVisible():
+            return super().eventFilter(watched, event)
         kind = event.type()
         if watched is self.scene.view and self.scene.camera_mode == 'chase':
             if kind == QEvent.Type.Wheel:
@@ -1707,12 +1919,13 @@ class MainWindow(QMainWindow):
                 if event.button() == Qt.MouseButton.LeftButton:
                     self.scene.chase_drag = None if kind == QEvent.Type.MouseButtonRelease else event.position()
                 return True
-        if watched is self:
-            if kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowDeactivate and self.motion.code != 'HOVER'):
-                self.stop_controls()
+        host = self.window()
+        if (watched is host and kind == QEvent.Type.WindowDeactivate
+                and self.motion.code not in ('HOVER', 'CRUISE')):
+            self.stop_controls()
         if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return super().eventFilter(watched, event)
-        if not isinstance(watched, QWidget) or watched.window() is not self:
+        if not isinstance(watched, QWidget) or (watched not in (host, self) and not self.isAncestorOf(watched)):
             return super().eventFilter(watched, event)
 
         key = event.key()
@@ -1790,6 +2003,8 @@ class MainWindow(QMainWindow):
     def update_readouts(self):
         motion = self.display_motion
         hovering = motion.code == 'HOVER'
+        cruising = motion.code == 'CRUISE'
+        water_speed = motion.water_speed if self.auv else 0.
         if hovering:
             if self.replay_sample is None:
                 adjusting = not self.motion.hover_settled
@@ -1797,11 +2012,13 @@ class MainWindow(QMainWindow):
                 target_rpm = RPM_LIMIT * hover_thrust(motion.current_speed)
                 adjusting = motion.effective_speed >= .001 or np.max(np.abs(motion.rpm - target_rpm)) >= 2.
             display = '悬停调整中' if adjusting else '悬停'
+        elif cruising:
+            display = '巡航 · 舵效不足' if water_speed < AuvMotion.steerage_speed else '巡航 · 定向定深'
         elif motion.code == 'STOP':
-            display = '待机'
+            display = '停桨滑行' if self.auv and water_speed > .01 else '待机'
         else:
             display = ' + '.join(COMMANDS[action][0] for action in motion.code.split('+'))
-        self.hover_button.setChecked(hovering)
+        self.hover_button.setChecked(hovering or cruising)
         self.speed_slider.setEnabled(self.replay_sample is None and not hovering)
         with QSignalBlocker(self.speed_slider):
             self.speed_slider.setValue(motion.speed)
@@ -1815,24 +2032,41 @@ class MainWindow(QMainWindow):
         self.status['位置 X / Y / Z'].setText(' / '.join(
             self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset))
         self.status['航行边界'].setText(motion.boundary or '—')
-        for station, right, left in zip(('尾', '中', '首'), motion.rpm[0::2], motion.rpm[1::2]):
-            values = []
-            for rpm in (left, right):
-                sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
-                values.append(f'{sign}{self.locale.toString(round(abs(rpm)))}')
-            self.status[f'{station}桨 · 左 / 右'].setText(f'{values[0]} / {values[1]} rpm')
+        if self.auv:
+            self.status['主桨转速'].setText(f'{self.locale.toString(round(motion.rpm[0]))} rpm')
+            self.status['方向舵 / 升降舵'].setText(' / '.join(
+                f'{self.locale.toString(angle, "f", 1)}°' for angle in motion.angles[1:]))
+            depth = (HOME_POSITION[2] - motion.position[2]) * AUV_LENGTH
+            depth = 0. if abs(depth) < .005 else depth
+            heading = round(motion.attitude[1]) % 360
+            self.status['航向 / 相对深度'].setText(f'{heading}° / {self.locale.toString(depth, "f", 2)} m')
+        else:
+            for station, right, left in zip(('尾', '中', '首'), motion.rpm[0::2], motion.rpm[1::2]):
+                values = []
+                for rpm in (left, right):
+                    sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
+                    values.append(f'{sign}{self.locale.toString(round(abs(rpm)))}')
+                self.status[f'{station}桨 · 左 / 右'].setText(f'{values[0]} / {values[1]} rpm')
         self.status['俯仰 / 偏航 / 横滚'].setText(' / '.join(
             f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
             for value in motion.attitude))
         self.status['渲染帧率'].setText(f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—')
         self.scene_command.setText(f'回放 · {display}' if self.replay_sample is not None else display)
-        self.scene_speed.setText(f'航速 {self.locale.toString(motion.effective_speed, "f", 2)} 艇长/s')
+        if self.auv:
+            self.scene_speed.setText(f'对水航速 {self.locale.toString(water_speed * AUV_LENGTH, "f", 2)} m/s')
+        else:
+            self.scene_speed.setText(f'航速 {self.locale.toString(motion.effective_speed, "f", 2)} 艇长/s')
 
     def showEvent(self, event):
         super().showEvent(event)
         self.last_time = self.sample_start = perf_counter()
         self.frame_count = 0
         self.frame_timer.start()
+
+    def hideEvent(self, event):
+        self.frame_timer.stop()
+        self.stop_controls()
+        super().hideEvent(event)
 
     def on_frame(self):
         now = perf_counter()
@@ -1865,16 +2099,70 @@ class MainWindow(QMainWindow):
         if walls_changed or elapsed >= .40:
             self.update_readouts()
 
-    def closeEvent(self, event):
+    def pause_station(self):
         self.stop_controls()
-        self.capture_track_sample(perf_counter(), force=True)
-        if not self.confirm_track_replacement():
-            event.ignore()
-            return
+        if self.track_start is not None:
+            self.capture_track_sample(perf_counter(), force=True)
+            self.track_start = None
+        self.play_origin = None
+        self.update_track_controls()
+
+    def shutdown(self):
         QApplication.instance().removeEventFilter(self)
         self.frame_timer.stop()
         self.speed_debounce.stop()
         self.scene.view.close()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, model_path=None, *, auv=False):
+        super().__init__()
+        self.setWindowTitle(WINDOW_TITLE)
+        self.resize(1200, 800)
+        self.setMinimumSize(920, 690)
+        self.setStyleSheet(STYLE)
+        self.model_paths = {auv: model_path}
+        self.stations = {}
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.stack.setCurrentWidget(self.station_for(auv))
+
+    @property
+    def station(self):
+        return self.stack.currentWidget()
+
+    def station_for(self, auv):
+        if auv not in self.stations:
+            station = StationPanel(self.model_paths.get(auv), auv=auv)
+            self.stack.addWidget(station)
+            self.stations[auv] = station
+            station.vehicle_selector.currentIndexChanged.connect(self.switch_vehicle)
+        return self.stations[auv]
+
+    def switch_vehicle(self, index):
+        current = self.station
+        auv = bool(index)
+        if current.auv == auv:
+            return
+        with QSignalBlocker(current.vehicle_selector):
+            current.vehicle_selector.setCurrentIndex(int(current.auv))
+        try:
+            destination = self.station_for(auv)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, '无法切换航行器', str(error))
+            return
+        current.pause_station()
+        self.stack.setCurrentWidget(destination)
+        destination.vehicle_selector.setFocus()
+
+    def closeEvent(self, event):
+        self.station.pause_station()
+        for station in self.stations.values():
+            if not station.confirm_track_replacement():
+                event.ignore()
+                return
+        for station in self.stations.values():
+            station.shutdown()
         super().closeEvent(event)
 
 
@@ -1882,12 +2170,16 @@ class MainWindow(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description=WINDOW_TITLE)
     parser.add_argument('--stl', type=Path, metavar='模型路径', help='指定小海龙 STL 文件')
+    parser.add_argument('--vehicle', choices=('xiaohailong', 'auv'), default='xiaohailong', help='选择仿真艇型')
     argument = parser.parse_args()
-    model_path = argument.stl or STL_PATH
+    auv = argument.vehicle == 'auv'
+    if auv and argument.stl is not None:
+        parser.error('--stl 适用于小海龙模式')
+    model_path = AUV_PATH if auv else argument.stl or STL_PATH
     app = QApplication([sys.argv[0]])
     app.setFont(QFont('Microsoft YaHei UI', 10))
     try:
-        window = MainWindow(model_path)
+        window = MainWindow(model_path, auv=auv)
     except (OSError, ValueError) as error:
         QMessageBox.critical(None, WINDOW_TITLE, f'无法载入模型。\n\n{model_path}\n\n{error}')
         return 1

@@ -30,12 +30,13 @@ app = QApplication([])
 app.setFont(QFont('Microsoft YaHei UI', 10))
 assert console.STL_PATH == project.resolve() / 'assets' / 'vehicle.stl'
 assert console.SEABED_PATH == project.resolve() / 'assets' / 'seabed.glb'
-window = console.MainWindow()
+host = console.MainWindow()
+window = host.station
 assert window.triangle_count == 286_670
-window.show()
-assert QTest.qWaitForWindowExposed(window)
+host.show()
+assert QTest.qWaitForWindowExposed(host)
 view = window.scene.view
-window.activateWindow()
+host.activateWindow()
 QTest.qWait(200)
 scene = window.scene
 assert scene.seabed_enabled
@@ -275,7 +276,7 @@ assert [line for line in window.log.toPlainText().splitlines() if line.startswit
 camera_selector.setCurrentIndex(camera_selector.findData('fixed'))
 assert scene.camera_mode == 'fixed' and scene.view.camera.parallel_projection
 QTest.qWait(250)
-window.resize(920, 690)
+host.resize(920, 690)
 QTest.qWait(180)
 assert window.size().toTuple() == (920, 690) and window.log.height() >= 48
 for button in (window.track_slider, window.track_events, window.track_export, window.track_live,
@@ -319,7 +320,7 @@ with TemporaryDirectory() as directory:
 
 QTest.mouseClick(window.track_record, click)
 assert scene.track_line.GetNumberOfLines() == 0 and scene.track_marks.GetNumberOfVerts() == 0
-window.resize(1200, 800)
+host.resize(1200, 800)
 QTest.mouseClick(window.home_button, click)
 window.motion.position[0] = console.FLIGHT_MAX[0] - .25
 window.motion.position[1] = -.20
@@ -428,9 +429,9 @@ QTest.keyRelease(view, Qt.Key.Key_R)
 QTest.mouseClick(window.track_record, click)
 QTest.mouseClick(window.track_record, click)
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Cancel):
-    assert not window.close()
+    assert not host.close()
 assert window.frame_timer.isActive()
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
-    window.close()
+    host.close()
 assert not window.frame_timer.isActive()
 print('第三人称拖动及角度保持、视角切换、悬停与定点回位、限位、水流、小地图、回放和新旧 CSV 通过')
