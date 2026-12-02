@@ -39,6 +39,8 @@ window.activateWindow()
 QTest.qWait(200)
 scene = window.scene
 assert scene.seabed_enabled
+assert scene.seabed.GetBounds()[0] <= -10.69 and scene.seabed.GetBounds()[1] >= 10.69
+np.testing.assert_allclose(scene.wall_actors['+Z'].GetBounds(), (-8.70, 8.70, -5.40, 5.40, 2.41, 2.41))
 click = Qt.MouseButton.LeftButton
 assert not window.track_play.isEnabled() and not window.track_export.isEnabled()
 
@@ -65,6 +67,7 @@ wait_for(lambda: not scene.flow_actor.GetVisibility())
 QTest.mouseClick(window.home_button, click)
 
 motion = console.Motion()
+np.testing.assert_allclose(console.FLIGHT_MAX - console.FLIGHT_MIN, [17.40, 10.80, 2.64])
 motion.set_current(.20, 90)
 motion.advance(.5)
 np.testing.assert_allclose(motion.position - console.HOME_POSITION, [0., .1, 0.], atol=1e-12)
@@ -83,11 +86,16 @@ assert motion.position[0] < console.FLIGHT_MAX[0] and not motion.walls
 for heading, face in ((0, '+X'), (90, '+Y'), (180, '-X'), (270, '-Y')):
     motion.reset_navigation()
     motion.set_current(.25, heading)
-    for _ in range(130):
+    for _ in range(360):
         motion.advance(.1)
     assert motion.walls == (face,) and motion.effective_speed < 1e-10
 motion.reset_navigation()
 motion.set_current(0., 0)
+motion.set_command('UP')
+for _ in range(100):
+    motion.advance(.1)
+assert motion.position[2] == console.FLIGHT_MAX[2] and motion.walls == ('+Z',)
+motion.reset_navigation()
 motion.set_command('DOWN')
 for _ in range(30):
     motion.advance(.1)
@@ -132,6 +140,33 @@ for water_speed in (0., .20, .50):
         motion.advance(.02)
     np.testing.assert_array_equal(motion.position, settled)
 
+# 先从静止进入悬停，再分别验证常见转流、最大流速逆转和深度偏差。
+motion = console.Motion()
+motion.set_current(.20, 0)
+motion.set_command('HOVER')
+for _ in range(400):
+    motion.advance(.02)
+assert motion.hover_settled
+target = motion.hover_position.copy()
+motion.set_current(.20, 90)
+assert not motion.hover_settled
+for _ in range(500):
+    motion.advance(.02)
+assert motion.hover_settled and np.linalg.norm(motion.position - target) < .003
+motion.set_current(.50, 90)
+for _ in range(500):
+    motion.advance(.02)
+assert motion.hover_settled
+motion.set_current(.50, 270)
+motion.position[2] += .30
+for _ in range(1500):
+    motion.advance(.02)
+assert motion.hover_settled and np.linalg.norm(motion.position - target) < .003
+np.testing.assert_array_equal(motion.hover_position, target)
+np.testing.assert_array_equal(motion.velocity, np.zeros(3))
+motion.set_command('STOP')
+assert motion.hover_position is None and not motion.hover_settled
+
 camera_selector = window.camera_selector
 assert camera_selector.currentData() == 'follow' and scene.view.camera.parallel_projection
 camera_selector.setCurrentIndex(camera_selector.findData('chase'))
@@ -152,6 +187,17 @@ scene.chase_yaw = 179.
 scene.update_chase_camera(window.motion.position, -179., .5)
 assert abs(scene.chase_yaw) == 180.
 scene.recenter_chase(window.motion)
+drag_start = view.rect().center()
+drag_end = drag_start + QPoint(-180, 25)
+QTest.mousePress(view, click, pos=drag_start)
+QTest.mouseMove(view, drag_end, 20)
+QTest.mouseRelease(view, click, pos=drag_end)
+assert scene.chase_drag is None and scene.chase_azimuth > 45. and scene.chase_elevation > 30.
+wait_for(lambda: np.linalg.norm(np.asarray(scene.view.camera.position) - start_eye) > .5)
+chosen_eye = np.asarray(scene.view.camera.position)
+QTest.qWait(120)
+np.testing.assert_allclose(scene.view.camera.position, chosen_eye)
+orbit_offset = chosen_eye - scene.chase_anchor
 
 QTest.mouseClick(window.track_record, click)
 assert window.track_start is not None and window.track[0].ms == 0
@@ -166,11 +212,14 @@ assert window.motion.code == 'STOP'
 wait_for(lambda: abs(scene.chase_yaw - window.motion.attitude[1]) < 2.)
 eye = np.asarray(scene.view.camera.position)
 propulsion_heading = console.current_velocity(1., -window.motion.attitude[1])
-assert not np.allclose(eye, start_eye)
-assert np.dot(eye - window.motion.position, propulsion_heading) < -1.
+assert not np.allclose(eye, chosen_eye)
+assert np.dot(eye - window.motion.position, propulsion_heading) < 0.
 assert eye[2] > window.motion.position[2] + .5
+np.testing.assert_allclose(
+    console.rotation((0, 0, 1), scene.chase_yaw) @ (eye - scene.chase_anchor), orbit_offset, atol=1e-9,
+)
 if len(sys.argv) > 2:
-    filename = Path(sys.argv[2]).with_name('third-person.png')
+    filename = Path(sys.argv[2]).with_name('third-person-orbit.png')
     QTest.qWait(100)
     assert window.screen().grabWindow(int(window.winId())).save(str(filename))
 assert any(sample.code == 'FWD+TURN_L' for sample in window.track)
@@ -180,6 +229,8 @@ QTest.mouseClick(window.home_button, click)
 assert window.track[-1].event == 'HOME'
 assert scene.track_line.GetNumberOfLines() == line_count
 
+# 边界坐标已单测覆盖。回放测试只需走完触限前的最后一段。
+window.motion.position[0] = console.FLIGHT_MAX[0] - .30
 view.setFocus()
 QTest.keyPress(view, Qt.Key.Key_W)
 wait_for(lambda: window.motion.boundary == 'X 轴边界')
@@ -205,6 +256,10 @@ turn_sample = next(sample for sample in window.track if sample.attitude[1] < -5.
 window.track_slider.setValue(turn_sample.ms)
 np.testing.assert_allclose(scene.chase_anchor, turn_sample.position)
 np.testing.assert_allclose(scene.chase_yaw, turn_sample.attitude[1])
+np.testing.assert_allclose(
+    console.rotation((0, 0, 1), scene.chase_yaw)
+    @ (np.asarray(scene.view.camera.position) - scene.chase_anchor), orbit_offset, atol=1e-9,
+)
 window.track_slider.setValue(end_ms - 120)
 QTest.mouseClick(window.track_play, click)
 wait_for(lambda: window.play_origin is None and window.track_slider.value() == end_ms)
@@ -252,8 +307,8 @@ with TemporaryDirectory() as directory:
         for sample in loaded:
             # 还原 v0.5 的水平活动范围，保留旧 CSV 的触限位置。
             row = list(sample.row()[:len(console.LEGACY_TRACK_COLUMNS)])
-            row[5] /= 2.
-            row[6] /= 2.
+            row[5] *= 1.45 / console.FLIGHT_MAX[0]
+            row[6] *= .90 / console.FLIGHT_MAX[1]
             writer.writerow(row)
     old = console.read_track_csv(legacy)
     hit = next(sample for sample in old if sample.event == 'BOUNDARY')
@@ -300,9 +355,10 @@ np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .20 / .53)
 hover_position = window.motion.position.copy()
 window.current_heading.setValue(90)
 slider.setValue(50)
+assert '悬停调整中' in window.status['当前动作'].text()
 wait_for(lambda: 'TX  $CMD,HOVER,94*' in window.log.toPlainText())
-wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 94%')
-assert np.linalg.norm(window.motion.position - hover_position) < .65
+wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 94%', timeout=24.)
+assert np.linalg.norm(window.motion.position - hover_position) < .003
 np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
 np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .50 / .53)
 np.testing.assert_allclose(window.motion.attitude[1], 90., atol=.12)
@@ -352,7 +408,7 @@ assert lower.GetVisibility()
 floor = console.FLIGHT_MIN[2]
 assert window.motion.active_boundary == '高度边界'
 bounds = lower.GetBounds()
-np.testing.assert_allclose(bounds, (-2.90, 2.90, -1.80, 1.80, floor, floor))
+np.testing.assert_allclose(bounds, (-8.70, 8.70, -5.40, 5.40, floor, floor))
 assert lower.GetMapper().GetInput().GetNumberOfPolys() == 1
 assert window.motion.velocity[2] == 0.
 window.current_heading.setValue(0)
@@ -360,6 +416,7 @@ slider.setValue(20)
 wait_for(lambda: window.motion.position[0] > .12)
 assert lower.GetVisibility() and window.status['航行边界'].text() == '高度边界'
 assert lower.GetBounds() == bounds and window.motion.position[2] == floor
+np.testing.assert_allclose(scene.flow_actor.GetPosition()[2], floor - console.HOME_POSITION[2])
 if len(sys.argv) > 2:
     filename = Path(sys.argv[2]).with_name('dive-limit.png')
     assert window.screen().grabWindow(int(window.winId())).save(str(filename))
@@ -376,4 +433,4 @@ assert window.frame_timer.isActive()
 with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
     window.close()
 assert not window.frame_timer.isActive()
-print('第三人称跟随、三种视角切换、悬停、限位、水流、小地图、回放、新旧 CSV 和 920×690 布局通过')
+print('第三人称拖动及角度保持、视角切换、悬停与定点回位、限位、水流、小地图、回放和新旧 CSV 通过')

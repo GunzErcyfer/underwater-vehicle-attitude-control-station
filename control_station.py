@@ -125,8 +125,8 @@ MOTION_KEYS.update({key: action for action, (key, _) in EXTRA_KEYS.items()})
 ROTOR_SIDES = np.array([rotor[3] for rotor in ROTORS])
 HEAVE_RATIOS = .55 * np.sign([rotor[1][2] for rotor in ROTORS])
 RPM_LIMIT = 1500.
-FLIGHT_MIN = np.array((-2.90, -1.80, -.23))
-FLIGHT_MAX = np.array((2.90, 1.80, .65))
+FLIGHT_MIN = np.array((-8.70, -5.40, -.23))
+FLIGHT_MAX = np.array((8.70, 5.40, 2.41))
 HOME_POSITION = np.array((0., 0., .225))
 TRAVEL_SPEED = {'FWD': .53, 'BWD': .40, 'UP': .25, 'DOWN': .25}
 AXIS_LIMITS = ('X 轴边界', 'Y 轴边界', '高度边界')
@@ -135,6 +135,7 @@ SEABED_LIMIT = '海底净空限制'
 THRUST_COLOR = '#ffc46b'
 MAX_CURRENT_SPEED = .50
 HOVER_YAW_RATE = 150.
+HOVER_POSITION_TOLERANCE = .002
 
 
 def current_velocity(speed, heading):
@@ -266,6 +267,8 @@ class Motion:
         self.current_speed = 0.
         self.current_heading = 0
         self.current = np.zeros(3)
+        self.hover_position = None
+        self.hover_settled = False
         self.boundary = ''
         self.active_boundary = ''
         self.walls = ()
@@ -292,11 +295,17 @@ class Motion:
         self.walls = ()
 
     def set_current(self, speed, heading):
+        current = current_velocity(speed, heading)
+        if not np.allclose(current, self.current, atol=1e-12, rtol=0.):
+            self.hover_settled = False
         self.current_speed = speed
         self.current_heading = heading
-        self.current[:] = current_velocity(speed, heading)
+        self.current[:] = current
 
     def set_command(self, code):
+        if code != self.code:
+            self.hover_position = None
+            self.hover_settled = False
         if code == 'HOVER':
             # 从正在执行的动作接管，首帧沿用速度、姿态和桨速。
             self.code = code
@@ -326,10 +335,19 @@ class Motion:
     def advance_hover(self, dt):
         blend = -math.expm1(-dt / .30)
         steer_blend = -math.expm1(-dt / .13)
+        correction = np.zeros(3)
+        if self.hover_position is not None:
+            error = self.hover_position - self.position
+            if np.linalg.norm(error) > HOVER_POSITION_TOLERANCE:
+                correction = .8 * error
+        heave = float(np.clip(correction[2], -TRAVEL_SPEED['DOWN'], TRAVEL_SPEED['UP']))
+        correction[2] = 0.
+        # 先刹停并迎流。锁定坐标后，再把对地回位速度叠加到抗流所需推力上。
+        desired = correction - self.current
         yaw_error = 0.
-        if self.current_speed:
-            upstream = 180. - self.current_heading
-            yaw_error = (upstream - self.attitude[1] + 180.) % 360. - 180.
+        if np.linalg.norm(desired) > 1e-9:
+            heading = -math.degrees(math.atan2(desired[1], desired[0]))
+            yaw_error = (heading - self.attitude[1] + 180.) % 360. - 180.
         target_rate = np.clip(3.5 * yaw_error, -HOVER_YAW_RATE, HOVER_YAW_RATE)
         self.yaw_rate += (target_rate - self.yaw_rate) * steer_blend
         aligned = abs(yaw_error) < .12 and abs(self.yaw_rate) < .45
@@ -340,22 +358,30 @@ class Motion:
         self.pitch -= self.attitude[0] * blend
         self.roll -= self.attitude[2] * blend
 
-        # 沿艇首轴制动，转向期间仍允许尚未抵消的水流和惯性产生位移。
+        # 水平推力沿艇首轴，转向期间仍可能随流漂移。首尾桨差动提供升沉推力。
         forward = current_velocity(1., -self.attitude[1])
-        balance = -float(np.dot(self.current, forward))
-        braking = -.65 * float(np.dot(self.velocity, forward))
-        surge = float(np.clip(balance + braking, -TRAVEL_SPEED['BWD'], TRAVEL_SPEED['FWD']))
-        target_velocity = -self.current + (surge - balance) * forward if aligned else surge * forward
+        along = float(np.dot(desired, forward))
+        braking = -.65 * float(np.dot(self.velocity, forward)) if self.hover_position is None else 0.
+        surge = float(np.clip(along + braking, -TRAVEL_SPEED['BWD'], TRAVEL_SPEED['FWD']))
+        target_velocity = desired + (surge - along) * forward if aligned else surge * forward
+        target_velocity[2] = heave
         self.move(target_velocity, dt, blend)
 
         throttle = (surge / TRAVEL_SPEED['FWD'] if surge >= 0.
                     else surge * .70 / TRAVEL_SPEED['BWD'])
         differential = .32 * self.yaw_rate / HOVER_YAW_RATE
-        ratios = np.clip(throttle + differential * (1 - 2 * ROTOR_SIDES), -1., 1.)
+        heave_ratio = heave / TRAVEL_SPEED['UP']
+        ratios = np.clip(throttle + differential * (1 - 2 * ROTOR_SIDES) + heave_ratio * HEAVE_RATIOS, -1., 1.)
         self.rpm += (ratios * RPM_LIMIT - self.rpm) * blend
         steady_rpm = RPM_LIMIT * hover_thrust(self.current_speed)
-        if (aligned and np.linalg.norm(self.propulsion_velocity + self.current) < .001
-                and np.max(np.abs(self.rpm - steady_rpm)) < 2.):
+        self.hover_settled = (
+            aligned and not correction.any() and not heave
+            and np.linalg.norm(self.propulsion_velocity + self.current) < .001
+            and np.max(np.abs(self.rpm - steady_rpm)) < 2.
+        )
+        if self.hover_settled:
+            if self.hover_position is None:
+                self.hover_position = self.position.copy()
             self.propulsion_velocity[:] = -self.current
             self.velocity.fill(0.)
             self.rpm.fill(steady_rpm)
@@ -595,6 +621,9 @@ class Scene:
         self.camera_anchor = HOME_POSITION.copy()
         self.chase_anchor = HOME_POSITION.copy()
         self.chase_yaw = 0.
+        self.chase_azimuth = 9.
+        self.chase_elevation = 30.
+        self.chase_drag = None
         self.chase_view_angle = 42.
         self.orbit_pose = None
         target = HOME_POSITION + np.array((0., 0., -.09))
@@ -670,6 +699,17 @@ class Scene:
         if not actors:
             self.seabed_error = '海底场景未能导入，当前显示网格'
             return
+
+        # 只延伸远处的沙地，让扩大的航区在两端仍有海床，保留中央地形和道具的位置。
+        ground = max(actors, key=lambda actor: actor.GetBounds()[1] - actor.GetBounds()[0])
+        surface = pv.wrap(ground.GetMapper().GetInput())
+        x = surface.points[:, 0]
+        edge = min(-float(x.min()), float(x.max()))
+        inner = 4.
+        target = self.flight_xy[0] + 2.
+        if inner < edge < target:
+            x += np.sign(x) * np.maximum(np.abs(x) - inner, 0.) * ((target - edge) / (edge - inner))
+            surface.GetPoints().Modified()
 
         # glTF 使用 Y 轴朝上，原窗口使用 Z 轴朝上。整体旋转保留各个网格的原始相对位置。
         self.seabed = vtkAssembly()
@@ -796,6 +836,7 @@ class Scene:
             return
         camera = self.view.camera
         self.camera_mode = mode
+        self.chase_drag = None
         if mode == 'chase':
             self.orbit_pose = (camera.position, camera.focal_point, camera.up)
             camera.parallel_projection = False
@@ -803,7 +844,7 @@ class Scene:
             camera.up = (0., 0., 1.)
             self.recenter_chase(motion)
             self.set_water_focus()
-            self.view.setToolTip('第三人称跟随艇尾，滚轮缩放')
+            self.view.setToolTip('左键拖动环绕艇体，松开保留观察角度，滚轮缩放')
             return
         if self.orbit_pose is not None:
             camera.SetPosition(self.orbit_pose[0])
@@ -834,11 +875,18 @@ class Scene:
         turn = (yaw - self.chase_yaw + 180.) % 360. - 180.
         self.chase_yaw = (self.chase_yaw + turn * blend + 180.) % 360. - 180.
         forward = current_velocity(1., -self.chase_yaw)
-        side = np.array((forward[1], -forward[0], 0.))
+        radial = current_velocity(1., 180. - self.chase_yaw + self.chase_azimuth)
+        elevation = math.radians(self.chase_elevation)
+        offset = 1.46 * (math.cos(elevation) * radial + (0., 0., math.sin(elevation)))
+        look_ahead = .28 * max(0., math.cos(math.radians(self.chase_azimuth)))
         camera = self.view.camera
-        camera.SetPosition(self.chase_anchor - 1.25 * forward + .20 * side + (0., 0., .72))
-        camera.SetFocalPoint(self.chase_anchor + .28 * forward)
-        camera.SetClippingRange(.05, 24.)
+        camera.SetPosition(self.chase_anchor + offset)
+        camera.SetFocalPoint(self.chase_anchor + look_ahead * forward)
+        camera.SetClippingRange(.05, max(24., 3. * self.fixed_view_span))
+
+    def orbit_chase_camera(self, delta):
+        self.chase_azimuth = (self.chase_azimuth - .30 * delta.x() + 180.) % 360. - 180.
+        self.chase_elevation = float(np.clip(self.chase_elevation + .30 * delta.y(), 8., 78.))
 
     def zoom_chase_camera(self, wheel_delta):
         self.chase_view_angle = float(np.clip(self.chase_view_angle * 1.10 ** (-wheel_delta / 120.), 28., 62.))
@@ -940,6 +988,8 @@ class Scene:
         if flow_setting != self.flow_setting:
             self.flow_setting = flow_setting
             self.update_flow_arrows(*flow_setting)
+        if motion.current_speed:
+            self.flow_actor.position = (0., 0., motion.position[2] - HOME_POSITION[2])
 
     def update_flow_arrows(self, speed, heading):
         self.flow_actor.SetVisibility(speed > 0.)
@@ -1645,8 +1695,17 @@ class MainWindow(QMainWindow):
             if kind == QEvent.Type.Wheel:
                 self.scene.zoom_chase_camera(event.angleDelta().y())
                 return True
-            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
-                        QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove):
+            if kind == QEvent.Type.MouseMove:
+                if self.scene.chase_drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+                    position = event.position()
+                    self.scene.orbit_chase_camera(position - self.scene.chase_drag)
+                    self.scene.chase_drag = position
+                else:
+                    self.scene.chase_drag = None
+                return True
+            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self.scene.chase_drag = None if kind == QEvent.Type.MouseButtonRelease else event.position()
                 return True
         if watched is self:
             if kind == QEvent.Type.Hide or (kind == QEvent.Type.WindowDeactivate and self.motion.code != 'HOVER'):
@@ -1732,8 +1791,11 @@ class MainWindow(QMainWindow):
         motion = self.display_motion
         hovering = motion.code == 'HOVER'
         if hovering:
-            target_rpm = RPM_LIMIT * hover_thrust(motion.current_speed)
-            adjusting = motion.effective_speed >= .001 or np.max(np.abs(motion.rpm - target_rpm)) >= 2.
+            if self.replay_sample is None:
+                adjusting = not self.motion.hover_settled
+            else:
+                target_rpm = RPM_LIMIT * hover_thrust(motion.current_speed)
+                adjusting = motion.effective_speed >= .001 or np.max(np.abs(motion.rpm - target_rpm)) >= 2.
             display = '悬停调整中' if adjusting else '悬停'
         elif motion.code == 'STOP':
             display = '待机'
