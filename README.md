@@ -6,6 +6,7 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 | 版本 | 内容 |
 |---|---|
+| [v0.4](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.4) | 连续海床、分层礁石和海草、实时水雾与光束 |
 | [v0.3](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.3) | 场景相对航行、组合操控、扩大的空气墙范围 |
 | [v0.2](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.2) | 实时 3D 海底、一键启动、海底与网格切换 |
 | [v0.1](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.1) | 网格版、左右移动、升降推力与六桨受力箭头 |
@@ -43,10 +44,12 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 ## 运行截图
 
-[组合操控](screenshots/11%20组合操控.png) · [扩大后的航行边界](screenshots/12%20扩大后的航行边界.png)
+[水下近景](screenshots/13%20完整水下场景.png) · [航行与受力箭头](screenshots/14%20完整海底航行.png) · [固定全景](screenshots/15%20完整海底全景.png)
+
+![完整海底全景](screenshots/15%20完整海底全景.png)
 
 ## 桨位和验证
 
 使用提示词原始六桨坐标。实际 STL 截面显示 #2、#3、#4、#5 桨心偏向艇体中心线，部分桨叶可能与内壁相交。参见[六桨定位检查](screenshots/六桨定位检查.png)。STL 文件在本机通过 `--stl` 读取。
 
-Windows 本机已验证一键启动、组合操控、逐轴停止和四个水平边界。上浮限位和下潜净空也已通过验证。
+Windows 本机已验证一键启动、组合操控、逐轴停止和四个水平边界。上浮限位和下潜净空也已通过验证。v0.4 的海底模式在画面稳定后实测 61.2–64.5 fps。

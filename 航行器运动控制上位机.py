@@ -364,13 +364,13 @@ class FlightClearance:
             low, high = triangles.min(axis=1), triangles.max(axis=1)
             start = np.floor((low[:, :2] - origin) / self.cell).astype(int)
             end = np.floor((high[:, :2] - origin) / self.cell).astype(int)
-            for first, last, top in zip(start, end, high[:, 2]):
-                x0, y0 = np.maximum(first, 0)
-                x1, y1 = np.minimum(last, np.asarray(ground.shape) - 1)
-                if x1 >= x0 and y1 >= y0:
-                    # 用三角面的最高点填入其投影包围盒，边缘单元也留出足够余量。
-                    region = ground[x0:x1 + 1, y0:y1 + 1]
-                    np.maximum(region, top, out=region)
+            start = np.maximum(start, 0)
+            end = np.minimum(end, np.asarray(ground.shape) - 1)
+            overlaps = np.all(start <= end, axis=1)
+            for (x0, y0), (x1, y1), top in zip(start[overlaps], end[overlaps], high[overlaps, 2]):
+                # 用三角面的最高点填入其投影包围盒，边缘单元也留出足够余量。
+                region = ground[x0:x1 + 1, y0:y1 + 1]
+                np.maximum(region, top, out=region)
 
         self.floor = np.full(tuple(size), -np.inf, dtype=np.float32)
         for dx in range(-padding + 1, padding):
@@ -411,6 +411,7 @@ class Scene:
         self.fixed_view_span = float(np.linalg.norm(self.flight_xy)) + hull_radius + .09
         self.floor = float(hull.bounds.z_min) + FLIGHT_MIN[2] - .055
         self.seabed = None
+        self.water_fog = []
         self.clearance = None
         self.seabed_enabled = False
         self.seabed_error = '海底场景资产未加载'
@@ -458,12 +459,13 @@ class Scene:
         self.follow_distance = float(np.linalg.norm(eye_offset))
         self.follow_camera = True
         self.camera_anchor = HOME_POSITION.copy()
-        target = HOME_POSITION + np.array((0., 0., -.06))
+        target = HOME_POSITION + np.array((0., 0., -.09))
         self.view.camera_position = [target + eye_offset, target, (0., 0., 1.)]
         self.view.enable_parallel_projection()
         self.base_scale = .46
         self.viewport_size = None
         self.view.camera.parallel_scale = self.base_scale
+        self.set_water_focus()
         self.view.reset_camera_clipping_range()
 
     def load_seabed(self, path, hull):
@@ -480,73 +482,107 @@ class Scene:
         world = transform(rotation((1, 0, 0), 90.), (0, 0, 0))
         self.clearance = FlightClearance(actors, world, hull)
         for actor in actors:
+            shader = actor.GetShaderProperty()
+            uniforms = shader.GetVertexCustomUniforms()
+            uniforms.SetUniformf('waterFocusDistance', 2.5)
+            shader.AddVertexShaderReplacement(
+                '//VTK::PositionVC::Dec', True,
+                '//VTK::PositionVC::Dec\nout float waterFogVSOutput;\n', False)
+            shader.AddVertexShaderReplacement(
+                '//VTK::PositionVC::Impl', True,
+                '//VTK::PositionVC::Impl\n'
+                '  float waterDepth = max(0.0, -vertexVCVSOutput.z - waterFocusDistance + 0.45);\n'
+                '  float waterDistance = length(vec3(vertexVCVSOutput.xy * 0.69, waterDepth));\n'
+                '  waterFogVSOutput = smoothstep(0.62, 5.6, waterDistance) * 0.79;\n', False)
+            shader.AddFragmentShaderReplacement(
+                '//VTK::PositionVC::Dec', True,
+                '//VTK::PositionVC::Dec\nin float waterFogVSOutput;\n', False)
+            shader.AddFragmentShaderReplacement(
+                '//VTK::Light::Impl', True,
+                '//VTK::Light::Impl\n'
+                '  gl_FragData[0].rgb = mix(gl_FragData[0].rgb, vec3(0.022, 0.099, 0.122), waterFogVSOutput);\n',
+                False)
+            self.water_fog.append(uniforms)
             renderer.RemoveActor(actor)
             self.seabed.AddPart(actor)
         self.seabed.RotateX(90.)
         self.seabed.PickableOff()
         renderer.AddActor(self.seabed)
-        self.seabed_extension = None
-
-        # 仰角较低或切到固定全景时，以同一沙地贴图填补原工程地块外的视野。
-        def ground_area(actor):
-            xmin, xmax, _, _, zmin, zmax = actor.GetMapper().GetInput().GetBounds()
-            return (xmax - xmin) * (zmax - zmin)
-
-        terrain = max(actors, key=ground_area)
-        sand_texture = terrain.GetProperty().GetTexture('albedoTex')
-        if sand_texture:
-            extension = pv.Plane(center=(0., 0., -.382), i_size=22., j_size=22.,
-                                 i_resolution=1, j_resolution=1)
-            xmin, xmax, _, _, zmin, zmax = terrain.GetBounds()
-            extension.active_texture_coordinates = (
-                (extension.points[:, :2] - (xmin, -zmax)) / (xmax - xmin, zmax - zmin))
-            far_image = pv.wrap(sand_texture.GetInput()).copy(deep=True)
-            colors = vtk_to_numpy(far_image.GetPointData().GetScalars())
-            colors[:, :3] = colors[:, :3] * .72
-            far_image.GetPointData().GetScalars().Modified()
-            texture = pv.Texture(far_image)
-            texture.SetUseSRGBColorSpace(sand_texture.GetUseSRGBColorSpace())
-            texture.repeat = True
-            texture.interpolate = True
-            texture.mipmap = True
-            self.seabed_extension = self.view.add_mesh(
-                extension, texture=texture, ambient=.58, diffuse=.25, pickable=False,
-                reset_camera=False, render=False, name='海底远景')
-
         self.seabed_light = pv.Light(position=(.12, -.45, 2.6), focal_point=(0., 0., -.32),
-                                    intensity=.42, color='#bfddea', light_type='scene light')
+                                    intensity=.46, color='#a8d9e9', light_type='scene light')
         self.view.add_light(self.seabed_light)
+        self.shaft_actor = self.add_light_shafts()
 
         rng = np.random.default_rng(1226)
         bubble_edge = self.flight_xy + .52
         self.bubble_floor = self.stream_min[2]
         self.bubble_height = FLIGHT_MAX[2] + .12 - self.bubble_floor
-        self.bubble_base = rng.uniform((-bubble_edge[0], -bubble_edge[1], self.bubble_floor),
-                                       (bubble_edge[0], bubble_edge[1], self.bubble_floor + self.bubble_height),
-                                       size=(30, 3))
+        motes = rng.uniform((-bubble_edge[0], -bubble_edge[1], self.bubble_floor),
+                            (bubble_edge[0], bubble_edge[1], self.bubble_floor + self.bubble_height),
+                            size=(56, 3))
+        columns = np.repeat(((.93, -.27), (-1.11, .53), (.28, 1.04)), 14, axis=0)
+        columns += rng.normal(0., .032, columns.shape)
+        self.bubble_base = np.vstack((motes, np.column_stack((columns, rng.uniform(-.26, .48, len(columns))))))
+        self.bubble_start = np.r_[np.full(len(motes), self.bubble_floor), np.full(len(columns), -.26)]
+        self.bubble_range = np.r_[np.full(len(motes), self.bubble_height), np.full(len(columns), .74)]
+        self.bubble_speed = np.r_[rng.uniform(.016, .040, len(motes)), rng.uniform(.092, .190, len(columns))]
         self.bubbles = pv.PolyData(self.bubble_base.astype(np.float32))
         self.bubble_actor = self.view.add_mesh(self.bubbles, color='#9bd8de', opacity=.36,
-                                              point_size=4., render_points_as_spheres=True,
+                                              point_size=3., render_points_as_spheres=True,
                                               lighting=False, pickable=False,
                                               reset_camera=False, render=False)
         self.bubble_time = 0.
         self.seabed_error = ''
         self.set_seabed_visible(True)
 
+    def add_light_shafts(self):
+        # 每束光由两片交叉的透明渐变组成，绕艇观察时仍可见。
+        shafts = ((-.97, .53, .105, 1.34), (-.43, .93, .098, 1.52),
+                  (.67, .61, .092, 1.45), (1.29, .77, .122, 1.65),
+                  (-1.68, 1.25, .16, 1.8), (.37, 1.78, .19, 1.89),
+                  (2.11, 1.53, .16, 1.72), (-.48, 2.78, .18, 2.13))
+        points = []
+        for index, (x, y, width, top) in enumerate(shafts):
+            bottom = np.array((x, y, -.31))
+            surface = np.array((x - .27, y + .12, top))
+            for angle in (.48 + index * .28, .48 + index * .28 + math.pi / 2.):
+                edge = width * np.array((math.cos(angle), math.sin(angle), 0.))
+                points.extend((bottom - 1.70 * edge, bottom + 1.70 * edge,
+                               surface + .64 * edge, surface - .64 * edge))
+        faces = np.column_stack((np.full(len(points) // 4, 4), np.arange(len(points)).reshape(-1, 4)))
+        ribbons = pv.PolyData(np.asarray(points, dtype=np.float32), faces=faces.ravel())
+        ribbons.active_texture_coordinates = np.tile(((0., 0.), (1., 0.), (1., 1.), (0., 1.)),
+                                                      (len(points) // 4, 1))
+        height, span = np.mgrid[0.:1.:128j, -1.:1.:64j]
+        edge_fade = np.maximum(0., np.exp(-4.2 * span**2) - np.exp(-4.2))
+        end_fade = np.sin(math.pi * height) ** .72
+        alpha = 38. * edge_fade * end_fade * (.54 + .46 * height)
+        pixels = np.empty((*alpha.shape, 4), dtype=np.uint8)
+        pixels[:, :, :3] = (116, 205, 222)
+        pixels[:, :, 3] = alpha.astype(np.uint8)
+        texture = pv.Texture(pixels)
+        texture.interpolate = True
+        return self.view.add_mesh(ribbons, texture=texture, lighting=False, pickable=False,
+                                  reset_camera=False, render=False, name='水下光束')
+
+    def set_water_focus(self):
+        distance = self.view.camera.GetDistance()
+        for uniforms in self.water_fog:
+            uniforms.SetUniformf('waterFocusDistance', distance)
+
     def set_seabed_visible(self, visible):
         if self.seabed is None:
             return
         self.seabed_enabled = visible
         self.seabed.SetVisibility(visible)
-        if self.seabed_extension is not None:
-            self.seabed_extension.SetVisibility(visible)
         self.seabed_light.SetSwitch(visible)
         self.bubble_actor.SetVisibility(visible)
+        self.shaft_actor.SetVisibility(visible)
         self.grid_actor.SetVisibility(not visible)
         for shadow in self.shadows:
             shadow.SetVisibility(not visible)
         if visible:
-            self.view.set_background('#16404b', top='#071923')
+            self.view.set_background('#173e46', top='#081a25')
         else:
             self.view.set_background('#101e28', top='#203743')
         self.view.reset_camera_clipping_range()
@@ -558,7 +594,7 @@ class Scene:
         # 在窄窗口给水平运动留余量，保持用户通过滚轮选定的相对缩放比例。
         aspect = size.height() / size.width()
         # 固定全景取景由活动范围驱动，边界调整后仍能同时看到航行器和场景参照物。
-        fitted_scale = (max(.55, .68 * aspect) if self.follow_camera
+        fitted_scale = (max(.70 if self.seabed_enabled else .55, .68 * aspect) if self.follow_camera
                         else self.fixed_view_span * max(.56, aspect))
         self.view.camera.parallel_scale *= fitted_scale / self.base_scale
         self.base_scale, self.viewport_size = fitted_scale, size
@@ -574,6 +610,7 @@ class Scene:
         direction = unit(np.asarray(camera.position) - focus)
         distance = self.follow_distance if enabled else self.follow_distance + 2. * self.fixed_view_span
         camera.position = focus + direction * distance
+        self.set_water_focus()
         self.view.reset_camera_clipping_range()
 
     def pan_camera(self, position):
@@ -637,9 +674,9 @@ class Scene:
         if self.seabed_enabled:
             self.bubble_time += dt
             points = self.bubbles.points
-            points[:, 2] = self.bubble_floor + (
-                self.bubble_base[:, 2] - self.bubble_floor + self.bubble_time * .038) % self.bubble_height
-            points[:, 0] = self.bubble_base[:, 0] + .009 * np.sin(self.bubble_time + 14 * self.bubble_base[:, 1])
+            points[:, 2] = self.bubble_start + (
+                self.bubble_base[:, 2] - self.bubble_start + self.bubble_time * self.bubble_speed) % self.bubble_range
+            points[:, 0] = self.bubble_base[:, 0] + .013 * np.sin(self.bubble_time + 14 * self.bubble_base[:, 1])
             self.bubbles.GetPoints().Modified()
 
         drift = motion.velocity / TRAVEL_SPEED['FWD']

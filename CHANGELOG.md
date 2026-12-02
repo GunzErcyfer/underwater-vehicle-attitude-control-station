@@ -1,5 +1,12 @@
 # 版本记录
 
+## [v0.4](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.4)
+
+- 将原 Blender 沙地和远处地形接成一块 16 × 17 艇长的连续海床，补充礁石、海草、宝箱碎片、旧木椅和纸片。
+- 加入随视角变化的水雾、柔和光束、上升气泡和悬浮颗粒，沙地贴图保留焦散与景物接触阴影。
+- 降低直航路线旁突出景物的高度，保留四个方向的活动边界，以及根据网格计算的下潜净空。
+- Windows 本机画面稳定后采样 61.2–64.5 fps。新增水下近景、航行和固定全景截图。
+
 ## [v0.3](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.3)
 
 - 航行器在静止的海底场景中持续航行，停机后停留在当前位置，支持跟随和固定视角。
