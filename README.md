@@ -6,6 +6,7 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 | 版本 | 内容 |
 |---|---|
+| [v0.5](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.5) | 三维航迹记录、时间轴回放、触限跳转与 CSV 导入导出 |
 | [v0.4](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.4) | 连续海床、分层礁石和海草、实时水雾与光束 |
 | [v0.3](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.3) | 场景相对航行、组合操控、扩大的空气墙范围 |
 | [v0.2](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.2) | 实时 3D 海底、一键启动、海底与网格切换 |
@@ -42,11 +43,17 @@ Windows 桌面程序，使用 PySide6 和 PyVista 显示小海龙航行器的六
 
 琥珀色箭头沿各导管的轴线指向艇体受力方向，长度随仿真转速变化。指令通道默认使用虚拟回环，组合指令以 `+` 连接各单轴代码，例如 `FWD+TURN_L`。代码提供 `send_command` 串口替换点和 `update_attitude(pitch, yaw, roll)` 姿态入口。
 
+## 航迹记录与回放
+
+1. 点击 3D 视窗下方的「开始记录」，正常操控航行器。青色线显示走过的路线，橙色点标记触限位置。关闭「跟随」可观察全局航迹。
+2. 点击「结束记录」，再点「回放」，也可以拖动时间轴或从「航迹事件」跳到触限或回起点的时刻。回放期间暂停实时操控，点「返回实时」恢复进入回放前的航行状态。
+3. 点击「导出 CSV」保存记录，之后可用「打开 CSV」载入并再次回放。CSV 包含时间、指令、速度设定、相对位置、姿态、航速分量、六桨转速与事件。位置以艇长计，角度以度计。
+
 ## 运行截图
 
-[水下近景](screenshots/13%20完整水下场景.png) · [航行与受力箭头](screenshots/14%20完整海底航行.png) · [固定全景](screenshots/15%20完整海底全景.png)
+[航迹记录与回放](screenshots/16%20航迹记录与回放.png) · [水下近景](screenshots/13%20完整水下场景.png) · [航行与受力箭头](screenshots/14%20完整海底航行.png) · [固定全景](screenshots/15%20完整海底全景.png)
 
-![完整海底全景](screenshots/15%20完整海底全景.png)
+![航迹记录与回放](screenshots/16%20航迹记录与回放.png)
 
 ## 桨位和验证
 

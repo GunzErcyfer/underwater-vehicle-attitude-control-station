@@ -1,5 +1,11 @@
 # 版本记录
 
+## [v0.5](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.5)
+
+- 在 3D 视窗绘制航迹和触限点，记录位置、姿态、指令、转速及回起点事件。
+- 增加时间轴、暂停和事件跳转。退出回放后恢复进入回放前的实时航行状态。
+- 支持导出 CSV 和重新打开录制文件。包含 Windows 上的录制、回放和 CSV 往返测试。
+
 ## [v0.4](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.4)
 
 - 将原 Blender 沙地和远处地形接成一块 16 × 17 艇长的连续海床，补充礁石、海草、宝箱碎片、旧木椅和纸片。

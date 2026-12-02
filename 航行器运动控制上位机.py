@@ -11,7 +11,12 @@
 """
 
 import argparse
+from bisect import bisect_right
 from collections import deque
+from contextlib import suppress
+import csv
+from dataclasses import dataclass
+from datetime import datetime
 from importlib import invalidate_caches
 from importlib.util import find_spec
 import math
@@ -21,7 +26,7 @@ import re
 import subprocess
 import sys
 from sysconfig import get_platform
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 
 
@@ -70,10 +75,10 @@ if install_dependencies:
 prepare_dependencies(install_dependencies)
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QLocale, QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
+    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
@@ -81,7 +86,9 @@ os.environ['QT_API'] = 'pyside6'
 import pyvista as pv
 from pyvistaqt import QtInteractor
 from vtkmodules.util.numpy_support import vtk_to_numpy
-from vtkmodules.vtkRenderingCore import vtkAssembly
+from vtkmodules.vtkCommonCore import vtkPoints
+from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+from vtkmodules.vtkRenderingCore import vtkActor, vtkAssembly, vtkPolyDataMapper
 
 
 # ─── 配置常量 ────────────────────────────────────────────────────────
@@ -123,6 +130,8 @@ FLIGHT_MIN = np.array((-1.45, -.90, -.10))
 FLIGHT_MAX = np.array((1.45, .90, .65))
 HOME_POSITION = np.array((0., 0., .225))
 TRAVEL_SPEED = {'FWD': .53, 'BWD': .40, 'UP': .25, 'DOWN': .25}
+AXIS_LIMITS = ('X 轴边界', 'Y 轴边界', '高度边界')
+SEABED_LIMIT = '海底净空限制'
 THRUST_COLOR = '#ffc46b'
 
 
@@ -243,6 +252,7 @@ class Motion:
         self.position = HOME_POSITION.copy()
         self.velocity = np.zeros(3)
         self.boundary = ''
+        self.active_boundary = ''
         self.clearance = clearance
         self.pitch = self.yaw = self.roll = self.yaw_rate = 0.
         self.external_attitude = np.zeros(3)
@@ -262,10 +272,12 @@ class Motion:
         self.position[:] = HOME_POSITION
         self.pitch = self.yaw = self.roll = 0.
         self.boundary = ''
+        self.active_boundary = ''
 
     def set_command(self, code):
         if self.code != code:
             self.boundary = ''
+            self.active_boundary = ''
         self.code = code
         self.actions = () if code == 'STOP' else tuple(code.split('+'))
         surge, turn, heave = (any(action in group for action in self.actions) for group in ACTION_GROUPS)
@@ -286,7 +298,7 @@ class Motion:
         destination = np.clip(proposed, FLIGHT_MIN, FLIGHT_MAX)
         limited = proposed != destination
         self.velocity[limited] = 0.
-        boundary = next((name for hit, name in zip(limited, ('X 轴边界', 'Y 轴边界', '高度边界')) if hit), '')
+        boundary = next((name for hit, name in zip(limited, AXIS_LIMITS) if hit), '')
 
         if self.clearance is not None:
             floor = self.clearance.at(destination[:2])
@@ -296,13 +308,14 @@ class Motion:
                 destination[:2] = self.position[:2]
                 self.velocity[:2] = 0.
                 floor = old_floor
-                boundary = '海底净空限制'
+                boundary = SEABED_LIMIT
             if destination[2] < floor:
                 destination[2] = floor
                 self.velocity[2] = max(0., self.velocity[2])
-                boundary = '海底净空限制'
+                boundary = SEABED_LIMIT
 
         self.position[:] = destination
+        self.active_boundary = boundary
         if boundary:
             self.boundary = boundary
 
@@ -337,6 +350,80 @@ class Motion:
 
 
 # ─── 3D 场景 ─────────────────────────────────────────────────────────
+TRACK_COLUMNS = ('time_ms', 'command', 'speed_setting_pct', 'boundary', 'event',
+                 'x_hull_length', 'y_hull_length', 'z_hull_length',
+                 'pitch_deg', 'yaw_deg', 'roll_deg', 'vx_hull_length_s', 'vy_hull_length_s', 'vz_hull_length_s',
+                 'stern_right_rpm', 'stern_left_rpm', 'mid_right_rpm', 'mid_left_rpm', 'bow_right_rpm', 'bow_left_rpm',
+                 'stern_right_deg', 'stern_left_deg', 'mid_right_deg', 'mid_left_deg', 'bow_right_deg', 'bow_left_deg')
+
+
+@dataclass(frozen=True)
+class TrackSample:
+    ms: int
+    code: str
+    speed: int
+    boundary: str
+    event: str
+    position: np.ndarray
+    attitude: np.ndarray
+    velocity: np.ndarray
+    rpm: np.ndarray
+    angles: np.ndarray
+
+    @property
+    def effective_speed(self):
+        return float(np.linalg.norm(self.velocity))
+
+    def row(self):
+        return (self.ms, self.code, self.speed, self.boundary, self.event, *(self.position - HOME_POSITION),
+                *self.attitude, *self.velocity, *self.rpm, *self.angles)
+
+    def interpolate(self, later, ms):
+        fraction = (ms - self.ms) / (later.ms - self.ms)
+        angle_delta = (later.attitude - self.attitude + 180.) % 360. - 180.
+        rotor_delta = (later.angles - self.angles + 180.) % 360. - 180.
+        return TrackSample(ms, self.code, self.speed, self.boundary, self.event,
+                           self.position + fraction * (later.position - self.position),
+                           (self.attitude + fraction * angle_delta + 180.) % 360. - 180.,
+                           self.velocity + fraction * (later.velocity - self.velocity),
+                           self.rpm + fraction * (later.rpm - self.rpm), self.angles + fraction * rotor_delta)
+
+
+def read_track_csv(path):
+    samples = []
+    with path.open(encoding='utf-8-sig', newline='') as file:
+        reader = csv.reader(file, strict=True)
+        if tuple(next(reader, ())) != TRACK_COLUMNS:
+            raise ValueError('CSV 列名与上位机的航迹格式不匹配。')
+        previous_ms = -1
+        for row in reader:
+            try:
+                if len(row) != len(TRACK_COLUMNS):
+                    raise ValueError
+                ms, speed = int(row[0]), int(row[2])
+                code, boundary, event = row[1], row[3], row[4]
+                axes = [ACTION_AXIS.get(action) for action in code.split('+')]
+                values = np.asarray(row[5:], dtype=float)
+                if (not previous_ms < ms <= 2_147_483_647 or (not samples and ms != 0)
+                        or not 10 <= speed <= 100 or event not in ('', 'BOUNDARY', 'HOME')
+                        or boundary not in ('', *AXIS_LIMITS, SEABED_LIMIT) or (event == 'BOUNDARY' and not boundary)
+                        or (code != 'STOP' and (None in axes or len(set(axes)) != len(axes)))
+                        or not np.isfinite(values).all() or np.any(np.abs(values[6:9]) > 1.)
+                        or np.any(np.abs(values[9:15]) > RPM_LIMIT + .01)):
+                    raise ValueError
+                position = values[:3] + HOME_POSITION
+                if np.any(position < FLIGHT_MIN - 1e-6) or np.any(position > FLIGHT_MAX + 1e-6):
+                    raise ValueError
+            except (ValueError, OverflowError) as error:
+                raise ValueError(f'第 {reader.line_num} 行含有无效的航迹数据。') from error
+            samples.append(TrackSample(ms, code, speed, boundary, event, position,
+                                       (values[3:6] + 180.) % 360. - 180., values[6:9], values[9:15], values[15:21] % 360.))
+            previous_ms = ms
+    if not samples:
+        raise ValueError('CSV 中没有航迹记录。')
+    return samples
+
+
 class FlightClearance:
     """从静态海底网格建立保守的净空表。运行时只查询一个单元。"""
 
@@ -451,6 +538,9 @@ class Scene:
                                             lighting=False, reset_camera=False, render=False)
         self.flow_actor.SetVisibility(False)
 
+        self.track_line = self.add_track_mesh((.37, .89, .78))
+        self.track_marks = self.add_track_mesh((1., .73, .31), points_only=True)
+
         if SEABED_PATH.is_file():
             self.load_seabed(SEABED_PATH, hull)
 
@@ -467,6 +557,62 @@ class Scene:
         self.view.camera.parallel_scale = self.base_scale
         self.set_water_focus()
         self.view.reset_camera_clipping_range()
+
+    def add_track_mesh(self, color, points_only=False):
+        mesh = vtkPolyData()
+        mesh.SetPoints(vtkPoints())
+        if points_only:
+            mesh.SetVerts(vtkCellArray())
+        else:
+            mesh.SetLines(vtkCellArray())
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(mesh)
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        actor.PickableOff()
+        actor.UseBoundsOff()
+        prop = actor.GetProperty()
+        prop.LightingOff()
+        prop.SetColor(color)
+        prop.SetLineWidth(3.)
+        prop.SetPointSize(8.)
+        prop.SetRenderPointsAsSpheres(True)
+        self.view.renderer.AddActor(actor)
+        return mesh
+
+    def clear_track(self):
+        for mesh, cells in ((self.track_line, self.track_line.GetLines()),
+                            (self.track_marks, self.track_marks.GetVerts())):
+            points = mesh.GetPoints()
+            points.Reset()
+            points.Modified()
+            cells.Reset()
+            cells.Modified()
+            mesh.Modified()
+
+    def add_track_sample(self, sample):
+        mesh = self.track_line
+        points = mesh.GetPoints()
+        last = points.GetNumberOfPoints() - 1
+        if last < 0 or sample.event == 'HOME' or np.linalg.norm(sample.position - points.GetPoint(last)) >= .002:
+            current = points.InsertNextPoint(*sample.position)
+            cells = mesh.GetLines()
+            if last >= 0 and sample.event != 'HOME':
+                cells.InsertNextCell(2)
+                cells.InsertCellPoint(last)
+                cells.InsertCellPoint(current)
+                cells.Modified()
+            points.Modified()
+            mesh.Modified()
+        if sample.event == 'BOUNDARY':
+            mesh = self.track_marks
+            points, cells = mesh.GetPoints(), mesh.GetVerts()
+            point = points.InsertNextPoint(*sample.position)
+            cells.InsertNextCell(1)
+            cells.InsertCellPoint(point)
+            points.Modified()
+            cells.Modified()
+            mesh.Modified()
 
     def load_seabed(self, path, hull):
         renderer = self.view.renderer
@@ -760,10 +906,16 @@ QFrame#line { color: #344853; }
 QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
 QFrame#sceneStatus QLabel { background: transparent; }
 QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
-QPushButton#seabedToggle, QPushButton#followToggle, QPushButton#homeButton {
+QFrame#trackPanel { background: #152630; border-top: 1px solid #354a55; }
+QFrame#trackPanel QLabel { background: transparent; }
+QFrame#trackPanel QComboBox { background: #223742; border: 1px solid #3b525e;
+                             border-radius: 6px; padding: 0 8px; min-height: 24px; }
+QFrame#trackPanel QComboBox:focus { border-color: #b1eefa; }
+QPushButton#seabedToggle, QPushButton#followToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
     min-height: 22px; max-height: 24px; padding: 0 8px;
 }
-QPushButton#seabedToggle:disabled { color: #92a6ae; border-color: #344956; }
+QPushButton#seabedToggle:disabled, QFrame#trackPanel QPushButton:disabled,
+QFrame#trackPanel QComboBox:disabled { color: #92a6ae; border-color: #344956; }
 '''
 
 
@@ -789,6 +941,11 @@ class MainWindow(QMainWindow):
         self.speed_debounce.timeout.connect(lambda: self.send_command(self.motion.code))
         self.buttons = {}
         self.held_inputs = {}
+        self.track = []
+        self.track_start = None
+        self.track_dirty = False
+        self.replay_sample = None
+        self.play_origin = None
 
         container = QWidget(self)
         self.setCentralWidget(container)
@@ -805,6 +962,7 @@ class MainWindow(QMainWindow):
         self.scene = Scene(right, hull)
         self.motion.clearance = self.scene.clearance
         right_layout.addWidget(self.scene.view, 1)
+        right_layout.addWidget(self.make_track_panel())
         right_layout.addWidget(self.make_scene_status())
         layout.addWidget(right, 1)
 
@@ -818,6 +976,8 @@ class MainWindow(QMainWindow):
         self.last_time = self.sample_start = perf_counter()
         self.frame_count = 0
         self.fps = 0.
+        self.set_track_time(0)
+        self.update_track_controls()
         self.update_readouts()
         QApplication.instance().installEventFilter(self)
 
@@ -880,7 +1040,8 @@ class MainWindow(QMainWindow):
         line.setObjectName('line')
         line.setFrameShape(QFrame.Shape.HLine)
         contents.addWidget(line)
-        contents.addWidget(label('实时状态', 'section'))
+        self.state_heading = label('实时状态', 'section')
+        contents.addWidget(self.state_heading)
         table = QGridLayout()
         table.setVerticalSpacing(4)
         table.setColumnStretch(1, 1)
@@ -907,11 +1068,11 @@ class MainWindow(QMainWindow):
         footer = QHBoxLayout()
         footer.addWidget(label('松开停止对应动作 · Esc 停机', muted=True))
         footer.addStretch(1)
-        home = QPushButton('回起点')
-        home.setObjectName('homeButton')
-        home.setToolTip('回起点（Home）')
-        home.clicked.connect(self.reset_navigation)
-        footer.addWidget(home)
+        self.home_button = QPushButton('回起点')
+        self.home_button.setObjectName('homeButton')
+        self.home_button.setToolTip('回起点（Home）')
+        self.home_button.clicked.connect(self.reset_navigation)
+        footer.addWidget(self.home_button)
         contents.addLayout(footer)
         return panel
 
@@ -929,6 +1090,226 @@ class MainWindow(QMainWindow):
             button.released.connect(lambda: self.release_control(('mouse', code)))
         self.buttons[code] = button
         return button
+
+    def make_track_panel(self):
+        panel = QFrame()
+        panel.setObjectName('trackPanel')
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setSpacing(4)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.track_record = QPushButton('开始记录')
+        self.track_record.setCheckable(True)
+        self.track_play = QPushButton('回放')
+        self.track_live = QPushButton('返回实时')
+        self.track_open = QPushButton('打开 CSV')
+        self.track_export = QPushButton('导出 CSV')
+        for button, action in ((self.track_record, self.toggle_recording), (self.track_play, self.toggle_playback),
+                               (self.track_live, self.stop_playback), (self.track_open, self.open_track),
+                               (self.track_export, self.export_track)):
+            button.clicked.connect(action)
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+
+        timeline = QHBoxLayout()
+        timeline.setSpacing(12)
+        self.track_time = label(muted=True)
+        self.track_time.setAccessibleName('当前时间和记录总时长')
+        timeline.addWidget(self.track_time)
+        self.track_slider = QSlider(Qt.Orientation.Horizontal)
+        self.track_slider.setAccessibleName('航迹回放时间轴')
+        self.track_slider.setRange(0, 0)
+        self.track_slider.setSingleStep(100)
+        self.track_slider.setPageStep(1000)
+        self.track_slider.valueChanged.connect(self.seek_track)
+        timeline.addWidget(self.track_slider, 1)
+        self.track_events = QComboBox()
+        self.track_events.setAccessibleName('跳转到航迹事件')
+        self.track_events.activated.connect(self.jump_to_track_event)
+        timeline.addWidget(self.track_events)
+        layout.addLayout(timeline)
+        self.track_events.addItem('无航迹事件')
+        return panel
+
+    @property
+    def display_motion(self):
+        return self.replay_sample or self.motion
+
+    @staticmethod
+    def track_time_text(ms):
+        minutes, remainder = divmod(ms, 60_000)
+        return f'{minutes:02}:{remainder // 1000:02}.{remainder // 100 % 10}'
+
+    def set_track_time(self, ms):
+        end = self.track[-1].ms if self.track else 0
+        with QSignalBlocker(self.track_slider):
+            self.track_slider.setMaximum(end)
+            self.track_slider.setValue(ms)
+        self.track_time.setText(f'{self.track_time_text(ms)} / {self.track_time_text(end)}')
+
+    def update_track_controls(self):
+        recording = self.track_start is not None
+        reviewing = self.replay_sample is not None
+        self.track_record.setChecked(recording)
+        self.track_record.setText('结束记录' if recording else '开始记录')
+        self.track_record.setEnabled(not reviewing)
+        self.track_play.setText('暂停回放' if self.play_origin is not None else '回放')
+        self.track_play.setEnabled(len(self.track) > 1 and not recording)
+        self.track_live.setEnabled(reviewing)
+        self.track_open.setEnabled(not recording and not reviewing)
+        self.track_export.setEnabled(bool(self.track) and not recording)
+        self.track_slider.setEnabled(len(self.track) > 1 and not recording)
+        self.track_events.setEnabled(self.track_events.count() > 1 and not recording)
+        for button in (*self.buttons.values(), self.home_button, self.speed_slider):
+            button.setEnabled(not reviewing)
+        self.state_heading.setText('回放状态' if reviewing else '实时状态')
+
+    def replace_track(self, samples):
+        self.track = samples
+        self.track_dirty = False
+        self.scene.clear_track()
+        self.track_events.clear()
+        self.track_events.addItem('无航迹事件')
+        for sample in samples:
+            self.add_track_visual(sample)
+        self.set_track_time(0)
+        self.update_track_controls()
+
+    def add_track_visual(self, sample):
+        self.scene.add_track_sample(sample)
+        if sample.event:
+            self.track_events.setItemText(0, '航迹事件')
+            title = '回起点' if sample.event == 'HOME' else sample.boundary
+            self.track_events.addItem(f'{self.track_time_text(sample.ms)}  {title}', sample.ms)
+
+    def capture_track_sample(self, now, force=False, event=''):
+        if self.track_start is None:
+            return
+        motion = self.motion
+        previous = self.track[-1] if self.track else None
+        boundary = motion.active_boundary
+        ms = max(0, int((now - self.track_start) * 1000))
+        if previous:
+            changed_boundary = previous.boundary != boundary
+            if not force and not changed_boundary and ms - previous.ms < 100:
+                return
+            ms = max(ms, previous.ms + 1)
+        else:
+            changed_boundary = bool(boundary)
+        if changed_boundary and boundary and not event:
+            event = 'BOUNDARY'
+        sample = TrackSample(ms, motion.code, motion.speed, boundary, event, motion.position.copy(),
+                             np.asarray(motion.attitude), motion.velocity.copy(), motion.rpm.copy(), motion.angles.copy())
+        self.track.append(sample)
+        self.track_dirty = True
+        self.add_track_visual(sample)
+        self.set_track_time(ms)
+
+    def toggle_recording(self):
+        now = perf_counter()
+        if self.track_start is not None:
+            self.capture_track_sample(now, force=True)
+            self.track_start = None
+        elif self.confirm_track_replacement():
+            self.replace_track([])
+            self.track_start = perf_counter()
+            self.capture_track_sample(self.track_start, force=True)
+        self.update_track_controls()
+        self.scene.view.setFocus()
+
+    def seek_track(self, ms):
+        if not self.track or self.track_start is not None:
+            return
+        self.play_origin = None
+        self.show_track_sample(ms)
+        self.update_track_controls()
+        self.update_readouts()
+
+    def jump_to_track_event(self, index):
+        ms = self.track_events.itemData(index)
+        if ms is not None:
+            self.seek_track(ms)
+
+    def show_track_sample(self, ms):
+        if self.replay_sample is None:
+            self.stop_controls()
+        self.set_track_time(ms)
+        index = max(0, bisect_right(self.track, ms, key=lambda sample: sample.ms) - 1)
+        current = self.track[index]
+        if index + 1 < len(self.track) and current.ms < ms and self.track[index + 1].event != 'HOME':
+            current = current.interpolate(self.track[index + 1], ms)
+        self.replay_sample = current
+
+    def toggle_playback(self):
+        if self.play_origin is not None:
+            self.play_origin = None
+        else:
+            ms = self.track_slider.value()
+            if self.replay_sample is None or ms >= self.track[-1].ms:
+                ms = 0
+            self.show_track_sample(ms)
+            self.play_origin = perf_counter() - ms / 1000.
+        self.update_track_controls()
+        self.update_readouts()
+
+    def stop_playback(self):
+        self.replay_sample = None
+        self.play_origin = None
+        self.set_track_time(0)
+        self.update_track_controls()
+        self.update_readouts()
+        self.scene.view.setFocus()
+
+    def confirm_track_replacement(self):
+        if not self.track_dirty:
+            return True
+        buttons = QMessageBox.StandardButton
+        choice = QMessageBox.question(self, '保存航迹', '当前航迹尚未导出。要先保存吗？',
+                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+        return choice == buttons.Discard or (choice == buttons.Save and self.export_track())
+
+    def open_track(self):
+        filename, _ = QFileDialog.getOpenFileName(self, '打开航迹', '', '航迹 CSV (*.csv)')
+        if not filename:
+            return
+        try:
+            samples = read_track_csv(Path(filename))
+        except (OSError, ValueError, csv.Error) as error:
+            QMessageBox.warning(self, '无法打开航迹', str(error))
+            return
+        if self.confirm_track_replacement():
+            self.replace_track(samples)
+
+    def export_track(self):
+        name = f'小海龙航迹_{datetime.now():%Y%m%d_%H%M%S}.csv'
+        filename, _ = QFileDialog.getSaveFileName(self, '导出航迹', name, '航迹 CSV (*.csv)')
+        if not filename:
+            return False
+        destination = Path(filename)
+        if not destination.suffix:
+            destination = destination.with_suffix('.csv')
+            if destination.exists() and QMessageBox.question(self, '覆盖航迹', f'要替换 {destination.name} 吗？',
+                                                            defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return False
+        temporary = None
+        try:
+            with NamedTemporaryFile('w', dir=destination.parent, encoding='utf-8-sig', newline='', delete=False) as file:
+                temporary = Path(file.name)
+                writer = csv.writer(file)
+                writer.writerow(TRACK_COLUMNS)
+                writer.writerows(sample.row() for sample in self.track)
+            temporary.replace(destination)
+        except (OSError, csv.Error) as error:
+            QMessageBox.warning(self, '无法导出航迹', str(error))
+            return False
+        finally:
+            if temporary:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+        self.track_dirty = False
+        return True
 
     def make_scene_status(self):
         bar = QFrame()
@@ -951,7 +1332,7 @@ class MainWindow(QMainWindow):
         follow.setToolTip('打开时相机跟随航行器，关闭时固定相机观察场景内的位移')
         follow.setCheckable(True)
         follow.setChecked(self.scene.follow_camera)
-        follow.toggled.connect(lambda enabled: self.scene.set_camera_follow(enabled, self.motion.position))
+        follow.toggled.connect(lambda enabled: self.scene.set_camera_follow(enabled, self.display_motion.position))
         row.addWidget(follow)
         mode = QPushButton('海底')
         mode.setObjectName('seabedToggle')
@@ -966,12 +1347,15 @@ class MainWindow(QMainWindow):
         return bar
 
     def reset_navigation(self):
+        if self.replay_sample is not None:
+            return
         self.stop_controls()
         self.motion.reset_navigation()
+        self.capture_track_sample(perf_counter(), force=True, event='HOME')
         self.update_readouts()
 
     def press_control(self, source, code):
-        if source not in self.held_inputs:
+        if self.replay_sample is None and source not in self.held_inputs:
             self.held_inputs[source] = code
             self.apply_held_controls()
 
@@ -995,6 +1379,7 @@ class MainWindow(QMainWindow):
         self.speed_debounce.stop()
         previous = set(self.motion.actions)
         self.motion.set_command(code)
+        self.capture_track_sample(perf_counter(), force=True)
         current = set(self.motion.actions)
         for action in previous ^ current:
             button = self.buttons[action]
@@ -1062,13 +1447,18 @@ class MainWindow(QMainWindow):
         self.motion.external_attitude[:] = adjustment
 
     def update_readouts(self):
-        display = ' + '.join(COMMANDS[action][0] for action in self.motion.actions) or '待机'
+        motion = self.display_motion
+        display = ('待机' if motion.code == 'STOP' else
+                   ' + '.join(COMMANDS[action][0] for action in motion.code.split('+')))
+        with QSignalBlocker(self.speed_slider):
+            self.speed_slider.setValue(motion.speed)
+        self.speed_value.setText(f'{motion.speed}%')
         self.status['当前动作'].setText(display)
-        offset = self.motion.position - HOME_POSITION
+        offset = motion.position - HOME_POSITION
         self.status['位置 X / Y / Z'].setText(' / '.join(
             self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset))
-        self.status['航行边界'].setText(self.motion.boundary or '—')
-        for station, right, left in zip(('尾', '中', '首'), self.motion.rpm[0::2], self.motion.rpm[1::2]):
+        self.status['航行边界'].setText(motion.boundary or '—')
+        for station, right, left in zip(('尾', '中', '首'), motion.rpm[0::2], motion.rpm[1::2]):
             values = []
             for rpm in (left, right):
                 sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
@@ -1076,10 +1466,10 @@ class MainWindow(QMainWindow):
             self.status[f'{station}桨 · 左 / 右'].setText(f'{values[0]} / {values[1]} rpm')
         self.status['俯仰 / 偏航 / 横滚'].setText(' / '.join(
             f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
-            for value in self.motion.attitude))
+            for value in motion.attitude))
         self.status['渲染帧率'].setText(f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—')
-        self.scene_command.setText(display)
-        self.scene_speed.setText(f'航速 {self.locale.toString(self.motion.effective_speed, "f", 2)} 艇长/s')
+        self.scene_command.setText(f'回放 · {display}' if self.replay_sample is not None else display)
+        self.scene_speed.setText(f'航速 {self.locale.toString(motion.effective_speed, "f", 2)} 艇长/s')
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1091,9 +1481,19 @@ class MainWindow(QMainWindow):
         now = perf_counter()
         dt = min(now - self.last_time, .10)
         self.last_time = now
-        self.motion.advance(dt)
+        if self.play_origin is not None:
+            end = self.track[-1].ms
+            ms = min(end, int((now - self.play_origin) * 1000.))
+            self.show_track_sample(ms)
+            if ms == end:
+                self.play_origin = None
+                self.update_track_controls()
+                self.update_readouts()
+        elif self.replay_sample is None:
+            self.motion.advance(dt)
+            self.capture_track_sample(now)
         self.scene.fit_viewport()
-        self.scene.apply_motion(self.motion, dt)
+        self.scene.apply_motion(self.display_motion, dt)
         self.scene.view.render()
         self.frame_count += 1
         end = perf_counter()
@@ -1106,6 +1506,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.stop_controls()
+        self.capture_track_sample(perf_counter(), force=True)
+        if not self.confirm_track_replacement():
+            event.ignore()
+            return
         QApplication.instance().removeEventFilter(self)
         self.frame_timer.stop()
         self.speed_debounce.stop()
