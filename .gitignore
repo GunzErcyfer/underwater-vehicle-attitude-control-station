@@ -7,3 +7,5 @@ dist/
 *.stl
 *.STL
 !/assets/vehicle.stl
+
+node_modules/

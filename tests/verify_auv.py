@@ -12,7 +12,8 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from web_controls import Controls
+from PySide6.QtWidgets import QApplication, QFileDialog
 
 
 def advance(motion, seconds):
@@ -71,7 +72,8 @@ def verify_window():
     host.show()
     assert QTest.qWaitForWindowExposed(host)
     host.activateWindow()
-    QTest.qWait(150)
+    ui = Controls(host)
+    ui.sync()
     window.frame_timer.stop()
     scene, motion = window.scene, window.motion
     model = scene.auv_model
@@ -106,29 +108,27 @@ def verify_window():
     advance(motion, .20)
     assert motion.position[0] > x and motion.water_speed > 0.
 
-    window.target_heading.setValue(10)
-    window.target_depth.setValue(.10)
-    QTest.mouseClick(window.hover_button, Qt.MouseButton.LeftButton)
+    ui.field('targetHeading', 10)
+    ui.field('depth', .10)
+    ui.click('#auto')
     assert motion.code == 'CRUISE' and motion.target_heading == 10 and motion.target_depth == .10
     advance(motion, 2)
     QTest.qWait(80)
-    assert '$ACK,CRUISE,OK' in window.log.toPlainText()
+    assert '$ACK,CRUISE,OK' in '\n'.join(window.log)
     assert motion.code == 'CRUISE'
-    window.update_readouts()
+    ui.sync()
     for size, file in (((1200, 800), 'auv-simulation.png'), ((920, 690), 'auv-compact.png')):
         host.resize(*size)
         scene.pan_camera(motion.position)
-        window.minimap.set_motion(motion)
         scene.fit_viewport()
         scene.apply_motion(motion, 0.)
         scene.view.render()
         QTest.qWait(200)
         assert motion.code == 'CRUISE' and scene.thrust_arrows[0].GetVisibility()
-        assert window.home_button.isVisible() and window.target_depth.isVisible()
-        assert window.width() == size[0] and window.height() == size[1]
-        for button in (*window.buttons.values(), window.hover_button):
-            assert button.parentWidget().rect().contains(button.geometry()), button.text()
-        assert window.grab().save(str(project / '.runtime' / file))
+        assert host.size().toTuple() == size
+        ui.check_layout()
+        assert ui.js("!!document.querySelector('#depth') && !!document.querySelector('#home')")
+        assert host.grab().save(str(project / '.runtime' / file))
 
     QTest.keyClick(window, Qt.Key.Key_Escape)
     assert motion.code == 'STOP' and not motion.rpm.any() and not motion.angles[1:].any()
@@ -143,7 +143,8 @@ def verify_window():
         window.replace_track(samples)
         window.seek_track(moving.ms)
         np.testing.assert_allclose(window.display_motion.angles, moving.angles)
-        assert not window.target_depth.isEnabled()
+        ui.sync()
+        assert ui.js("document.querySelector('#depth').disabled")
         window.stop_playback()
         try:
             station.read_track_csv(path)
@@ -151,13 +152,15 @@ def verify_window():
             pass
         else:
             raise AssertionError('AUV track accepted in six-thruster mode')
-    window.current_speed_slider.setValue(12)
+    ui.sync()
+    ui.field('flow', .12)
     window.toggle_recording()
-    QTest.mouseClick(window.hover_button, Qt.MouseButton.LeftButton)
+    ui.sync()
+    ui.click('#auto')
     window.frame_timer.start()
     assert motion.code == 'CRUISE' and window.track_start is not None
     handle = host.winId()
-    QTest.keyClick(window.vehicle_selector, Qt.Key.Key_Up)
+    ui.switch(False)
     six_thruster = host.station
     assert six_thruster is not window and not six_thruster.auv and host.winId() == handle
     assert six_thruster.triangle_count == 286_670 and six_thruster.frame_timer.isActive()
@@ -167,37 +170,40 @@ def verify_window():
     old_position = motion.position.copy()
     old_track = tuple(window.track)
 
-    six_thruster.current_speed_slider.setValue(23)
+    ui.field('flow', .23)
     six_thruster.toggle_recording()
     QTest.keyPress(six_thruster.scene.view, Qt.Key.Key_W)
     assert six_thruster.motion.code == 'FWD'
-    QTest.keyClick(six_thruster.vehicle_selector, Qt.Key.Key_Down)
+    # 页面发起异步切换，重新显示后水流与惯性会立即恢复。
+    np.testing.assert_array_equal(motion.position, old_position)
+    with patch.object(motion, 'advance') as resume:
+        ui.switch(True)
+        np.testing.assert_array_equal(motion.position, old_position)
+        assert resume.called
     assert host.station is window and host.winId() == handle
     assert not six_thruster.frame_timer.isActive() and window.frame_timer.isActive()
     assert six_thruster.motion.code == 'STOP' and not six_thruster.held_inputs
     assert six_thruster.motion.current_speed == .23 and window.motion.current_speed == .12
     assert all(current is previous for current, previous in zip(window.track, old_track, strict=True))
-    np.testing.assert_array_equal(motion.position, old_position)
     QTest.keyRelease(window.scene.view, Qt.Key.Key_W)
 
     window.toggle_playback()
-    QTest.keyClick(window.vehicle_selector, Qt.Key.Key_Up)
+    ui.switch(False)
     assert window.replay_sample is not None and window.play_origin is None
     assert host.station is six_thruster
-    QTest.keyClick(six_thruster.vehicle_selector, Qt.Key.Key_Down)
+    ui.switch(True)
     assert host.station is window and window.replay_sample is not None
     window.stop_playback()
     QTest.qWait(100)
     assert host.grab().save(str(project / '.runtime' / 'vehicle-switch.png'))
 
-    buttons = QMessageBox.StandardButton
-    with patch.object(QMessageBox, 'question', side_effect=[buttons.Discard, buttons.Cancel]) as confirm:
+    with patch.object(host, 'ask', side_effect=['discard', 'cancel']) as confirm:
         assert not host.close() and confirm.call_count == 2
     assert host.isVisible() and window.frame_timer.isActive()
     with TemporaryDirectory() as directory:
         auv_path = Path(directory) / 'auv.csv'
         six_path = Path(directory) / 'xiaohailong.csv'
-        with (patch.object(QMessageBox, 'question', return_value=buttons.Save),
+        with (patch.object(host, 'ask', return_value='save'),
               patch.object(QFileDialog, 'getSaveFileName', side_effect=[(str(auv_path), 'CSV'), (str(six_path), 'CSV')])):
             assert host.close()
         assert len(station.read_track_csv(auv_path, auv=True)) == len(window.track)

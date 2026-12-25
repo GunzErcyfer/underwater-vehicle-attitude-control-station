@@ -16,7 +16,8 @@ import numpy as np
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QFont, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
+from web_controls import Controls
+from PySide6.QtWidgets import QApplication, QFileDialog
 
 
 def wait_for(condition, timeout=7.):
@@ -37,35 +38,28 @@ host.show()
 assert QTest.qWaitForWindowExposed(host)
 view = window.scene.view
 host.activateWindow()
+ui = Controls(host)
 QTest.qWait(200)
 scene = window.scene
 assert scene.seabed_enabled
 assert scene.seabed.GetBounds()[0] <= -10.69 and scene.seabed.GetBounds()[1] >= 10.69
 np.testing.assert_allclose(scene.wall_actors['+Z'].GetBounds(), (-8.70, 8.70, -5.40, 5.40, 2.41, 2.41))
 click = Qt.MouseButton.LeftButton
-assert not window.track_play.isEnabled() and not window.track_export.isEnabled()
-
-slider = window.current_speed_slider
-center_y = slider.height() // 2
-QTest.mousePress(slider, click, pos=QPoint(8, center_y))
-assert slider.isSliderDown()
-QTest.mouseMove(slider, QPoint(slider.width() // 2, center_y), 20)
-assert 0 < slider.value() < slider.maximum()
-assert window.motion.current_speed == slider.value() / 100.
-assert window.current_speed_value.text() == f'{window.motion.current_speed:.2f} 艇长/s'
+assert ui.js("document.querySelector('#play').disabled && document.querySelector('#export').disabled")
+ui.field('flow', .25)
+assert window.motion.current_speed == .25
 wait_for(lambda: scene.flow_actor.GetVisibility())
 first_arrow = np.diff(scene.flow_mesh.points[:2], axis=0)[0]
 assert first_arrow[0] > 0. and first_arrow[1] == 0.
-QTest.mouseRelease(slider, click, pos=QPoint(slider.width() // 2, center_y))
-slider.setValue(slider.maximum())
-window.current_heading.setValue(90)
+ui.field('flow', .50)
+ui.field('heading', 90)
 wait_for(lambda: scene.flow_setting == (console.MAX_CURRENT_SPEED, 90))
 faster_arrow = np.diff(scene.flow_mesh.points[:2], axis=0)[0]
 np.testing.assert_allclose(faster_arrow[[0, 2]], 0., atol=1e-7)
 assert faster_arrow[1] > first_arrow[0]
-slider.setValue(0)
+ui.field('flow', 0)
 wait_for(lambda: not scene.flow_actor.GetVisibility())
-QTest.mouseClick(window.home_button, click)
+ui.click('#home')
 
 motion = console.Motion()
 np.testing.assert_allclose(console.FLIGHT_MAX - console.FLIGHT_MIN, [17.40, 10.80, 2.64])
@@ -168,9 +162,8 @@ np.testing.assert_array_equal(motion.velocity, np.zeros(3))
 motion.set_command('STOP')
 assert motion.hover_position is None and not motion.hover_settled
 
-camera_selector = window.camera_selector
-assert camera_selector.currentData() == 'follow' and scene.view.camera.parallel_projection
-camera_selector.setCurrentIndex(camera_selector.findData('chase'))
+assert scene.camera_mode == 'follow' and scene.view.camera.parallel_projection
+ui.camera(1)
 assert scene.camera_mode == 'chase' and not scene.view.camera.parallel_projection
 start_eye = np.asarray(scene.view.camera.position)
 start_angle = scene.view.camera.view_angle
@@ -200,9 +193,9 @@ QTest.qWait(120)
 np.testing.assert_allclose(scene.view.camera.position, chosen_eye)
 orbit_offset = chosen_eye - scene.chase_anchor
 
-QTest.mouseClick(window.track_record, click)
+ui.click('#record')
 assert window.track_start is not None and window.track[0].ms == 0
-window.speed_slider.setValue(100)
+ui.field('speed', 100)
 QTest.keyPress(view, Qt.Key.Key_W)
 QTest.keyPress(view, Qt.Key.Key_A)
 assert window.motion.code == 'FWD+TURN_L'
@@ -222,12 +215,13 @@ np.testing.assert_allclose(
 if len(sys.argv) > 2:
     filename = Path(sys.argv[2]).with_name('third-person-orbit.png')
     QTest.qWait(100)
-    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
+    assert host.grab().save(str(filename))
 assert any(sample.code == 'FWD+TURN_L' for sample in window.track)
 assert scene.track_line.GetNumberOfLines() > 2
 line_count = scene.track_line.GetNumberOfLines()
-QTest.mouseClick(window.home_button, click)
-assert window.track[-1].event == 'HOME'
+prior = len(window.track)
+ui.click('#home')
+assert any(sample.event == 'HOME' for sample in window.track[prior:])
 assert scene.track_line.GetNumberOfLines() == line_count
 
 # 边界坐标已单测覆盖。回放测试只需走完触限前的最后一段。
@@ -236,63 +230,59 @@ view.setFocus()
 QTest.keyPress(view, Qt.Key.Key_W)
 wait_for(lambda: window.motion.boundary == 'X 轴边界')
 QTest.keyRelease(view, Qt.Key.Key_W)
-QTest.mouseClick(window.track_record, click)
+ui.click('#record')
 assert window.track_start is None and window.track_dirty
 assert scene.track_marks.GetNumberOfVerts() == 1
 assert [sample.event for sample in window.track if sample.event] == ['HOME', 'BOUNDARY']
-assert window.track_events.count() == 3
+assert len(window.events) == 2
 end_ms = window.track[-1].ms
 live_position = window.motion.position.copy()
-tx_before = [line for line in window.log.toPlainText().splitlines() if line.startswith('TX  ')]
+tx_before = [line for line in window.log if line.startswith('TX  ')]
 
-QTest.mouseClick(window.track_play, click)
-wait_for(lambda: window.track_slider.value() > 200)
-QTest.mouseClick(window.track_play, click)
-assert window.play_origin is None and window.track_live.isEnabled()
-assert window.state_heading.text() == '回放状态'
-current_ms = window.track_slider.value()
+ui.click('#play')
+wait_for(lambda: window.track_ms > 200)
+ui.click('#play')
+assert window.play_origin is None and ui.js("!document.querySelector('#live').disabled")
+assert ui.js("document.querySelector('.telemetry h3').textContent") == '回放状态'
+current_ms = window.track_ms
 QTest.qWait(180)
-assert window.track_slider.value() == current_ms
+assert window.track_ms == current_ms
 turn_sample = next(sample for sample in window.track if sample.attitude[1] < -5.)
-window.track_slider.setValue(turn_sample.ms)
+window.seek_track(turn_sample.ms)
 np.testing.assert_allclose(scene.chase_anchor, turn_sample.position)
 np.testing.assert_allclose(scene.chase_yaw, turn_sample.attitude[1])
 np.testing.assert_allclose(
     console.rotation((0, 0, 1), scene.chase_yaw)
     @ (np.asarray(scene.view.camera.position) - scene.chase_anchor), orbit_offset, atol=1e-9,
 )
-window.track_slider.setValue(end_ms - 120)
-QTest.mouseClick(window.track_play, click)
-wait_for(lambda: window.play_origin is None and window.track_slider.value() == end_ms)
-window.track_events.setCurrentIndex(2)
-window.track_events.activated.emit(2)
+window.seek_track(end_ms - 120)
+ui.click('#play')
+wait_for(lambda: window.play_origin is None and window.track_ms == end_ms)
+ui.sync()
+ui.click('#events')
+ui.click('[role=listbox]:not(#choices) [role=option]:last-child')
 assert window.replay_sample.event == 'BOUNDARY'
-assert window.status['航行边界'].text() == 'X 轴边界'
+assert window.snapshot()['status']['航行边界'] == 'X 轴边界'
 QTest.keyClick(view, Qt.Key.Key_W)
 QTest.keyClick(view, Qt.Key.Key_Home)
 np.testing.assert_array_equal(window.motion.position, live_position)
-assert [line for line in window.log.toPlainText().splitlines() if line.startswith('TX  ')] == tx_before
+assert [line for line in window.log if line.startswith('TX  ')] == tx_before
 
-camera_selector.setCurrentIndex(camera_selector.findData('fixed'))
+ui.camera(2)
 assert scene.camera_mode == 'fixed' and scene.view.camera.parallel_projection
 QTest.qWait(250)
 host.resize(920, 690)
 QTest.qWait(180)
-assert window.size().toTuple() == (920, 690) and window.log.height() >= 48
-for button in (window.track_slider, window.track_events, window.track_export, window.track_live,
-               slider, window.current_heading, window.minimap, window.hover_button, camera_selector):
-    area = button.geometry()
-    assert button.isVisible() and button.parentWidget().rect().contains(area), (
-        button.objectName(), button.accessibleName(), area, button.parentWidget().rect(),
-    )
-QTest.mouseClick(window.track_live, click)
-assert window.replay_sample is None and window.state_heading.text() == '实时状态'
+assert host.size().toTuple() == (920, 690)
+ui.check_layout()
+ui.click('#live')
+assert window.replay_sample is None and ui.js("document.querySelector('.telemetry h3').textContent") == '实时状态'
 np.testing.assert_array_equal(window.motion.position, live_position)
 
 with TemporaryDirectory() as directory:
     filename = Path(directory) / 'track.csv'
     with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(filename), '')):
-        QTest.mouseClick(window.track_export, click)
+        ui.click('#export')
     loaded = console.read_track_csv(filename)
     assert len(loaded) == len(window.track) and loaded[-1].ms == end_ms
     for saved, original in zip(loaded, window.track):
@@ -315,72 +305,74 @@ with TemporaryDirectory() as directory:
     hit = next(sample for sample in old if sample.event == 'BOUNDARY')
     assert hit.walls == ('+X',) and not hit.current_speed
     with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(filename), '')):
-        QTest.mouseClick(window.track_open, click)
+        ui.click('#open')
     assert window.track[-1].ms == end_ms and scene.track_marks.GetNumberOfVerts() == 1
 
-QTest.mouseClick(window.track_record, click)
+ui.click('#record')
 assert scene.track_line.GetNumberOfLines() == 0 and scene.track_marks.GetNumberOfVerts() == 0
 host.resize(1200, 800)
-QTest.mouseClick(window.home_button, click)
+ui.click('#home')
 window.motion.position[0] = console.FLIGHT_MAX[0] - .25
 window.motion.position[1] = -.20
-slider.setValue(20)
-window.current_heading.setValue(30)
+ui.field('flow', .2)
+ui.field('heading', 30)
 wait_for(lambda: window.motion.position[1] > -.17)
 assert window.motion.code == 'STOP' and not window.motion.rpm.any()
 wait_for(lambda: scene.wall_actors['+X'].GetVisibility())
-assert window.motion.walls == window.minimap.pose[-1] == ('+X',)
-assert window.status['航行边界'].text() == 'X 轴边界'
-assert window.scene_speed.text() == '航速 0.10 艇长/s'
-assert window.current_overlay.isVisible() and window.current_overlay.text() == '水流 0.20 艇长/s'
-x, y = window.motion.position[:2]
-assert x == console.FLIGHT_MAX[0] and window.minimap.map_point(x, y).x() == window.minimap.area.right()
+assert window.motion.walls == window.snapshot()['walls'] == ('+X',)
+assert window.snapshot()['status']['航行边界'] == 'X 轴边界'
+assert round(window.motion.effective_speed, 2) == .10
+assert window.snapshot()['flow'] == .20
+assert window.motion.position[0] == console.FLIGHT_MAX[0] and window.snapshot()['x'] == 1
 assert window.motion.velocity[0] == 0 < window.motion.velocity[1]
-capture = window.screen().grabWindow(int(window.winId()))
+capture = host.grab()
 if len(sys.argv) > 2:
     assert capture.save(sys.argv[2])
-map_pixel = window.minimap.mapTo(window, QPoint(20, 35)) * capture.devicePixelRatio()
-map_color = capture.toImage().pixelColor(map_pixel).name()
-assert map_color == '#10202a', (map_pixel, map_color, capture.devicePixelRatio())
+ui.sync()
+assert ui.js("document.querySelector('#position').getAttribute('transform').startsWith('translate(174 ')")
+assert ui.js("document.querySelectorAll('#map > path').length === 2")
 
-QTest.mouseClick(window.hover_button, click)
-assert window.motion.code == 'HOVER' and window.hover_button.isChecked()
-assert not window.speed_slider.isEnabled()
-assert '悬停调整中' in window.status['当前动作'].text()
-wait_for(lambda: '$ACK,HOVER,OK' in window.log.toPlainText())
+ui.click('#auto')
+assert window.motion.code == 'HOVER' and ui.js("document.querySelector('#auto').checked")
+assert ui.js("document.querySelector('#speed').disabled")
+assert '悬停调整中' in window.snapshot()['status']['当前动作']
+wait_for(lambda: '$ACK,HOVER,OK' in '\n'.join(window.log))
 if len(sys.argv) > 2:
     filename = Path(sys.argv[2]).with_name('hover-transition.png')
-    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
-wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 38%')
+    assert host.grab().save(str(filename))
+wait_for(lambda: window.snapshot()['status']['当前动作'] == '悬停 · 推力 38%')
 np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .20 / .53)
 hover_position = window.motion.position.copy()
-window.current_heading.setValue(90)
-slider.setValue(50)
-assert '悬停调整中' in window.status['当前动作'].text()
-wait_for(lambda: 'TX  $CMD,HOVER,94*' in window.log.toPlainText())
-wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 94%', timeout=24.)
+ui.field('heading', 90)
+ui.field('flow', .5)
+assert '悬停调整中' in window.snapshot()['status']['当前动作']
+wait_for(lambda: 'TX  $CMD,HOVER,94*' in '\n'.join(window.log))
+wait_for(lambda: window.snapshot()['status']['当前动作'] == '悬停 · 推力 94%', timeout=24.)
 assert np.linalg.norm(window.motion.position - hover_position) < .003
 np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
 np.testing.assert_allclose(window.motion.rpm, console.RPM_LIMIT * .50 / .53)
 np.testing.assert_allclose(window.motion.attitude[1], 90., atol=.12)
+wait_for(lambda: window.track[-1].current_speed == .50 and not window.track[-1].velocity.any())
 if len(sys.argv) > 2:
     filename = Path(sys.argv[2]).with_name('hover-steady.png')
-    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
-slider.setValue(0)
-wait_for(lambda: window.status['当前动作'].text() == '悬停 · 推力 0%')
+    assert host.grab().save(str(filename))
+ui.field('flow', 0)
+wait_for(lambda: window.snapshot()['status']['当前动作'] == '悬停 · 推力 0%')
 assert not window.motion.rpm.any()
 np.testing.assert_array_equal(window.motion.velocity, [0., 0., 0.])
 QTest.keyClick(view, Qt.Key.Key_W)
-assert not window.hover_button.isChecked() and window.motion.code == 'STOP'
-QTest.mouseClick(window.hover_button, click)
+ui.sync()
+assert not ui.js("document.querySelector('#auto').checked") and window.motion.code == 'STOP'
+ui.click('#auto')
 QTest.keyClick(view, Qt.Key.Key_Escape)
-assert not window.hover_button.isChecked() and window.motion.code == 'STOP'
+ui.sync()
+assert not ui.js("document.querySelector('#auto').checked") and window.motion.code == 'STOP'
 
-QTest.mouseClick(window.track_record, click)
+ui.click('#record')
 with TemporaryDirectory() as directory:
     filename = Path(directory) / 'current-track.csv'
     with patch.object(QFileDialog, 'getSaveFileName', return_value=(str(filename), '')):
-        QTest.mouseClick(window.track_export, click)
+        ui.click('#export')
     samples = console.read_track_csv(filename)
     hit = next(sample for sample in samples if sample.event == 'BOUNDARY')
     assert (hit.current_speed, hit.current_heading, hit.walls) == (.20, 30, ('+X',))
@@ -389,18 +381,20 @@ with TemporaryDirectory() as directory:
                  if sample.code == 'HOVER' and sample.current_speed == .50 and not sample.velocity.any())
     assert not hover.velocity.any() and hover.current_heading == 90
     window.seek_track(hover.ms)
-    assert window.hover_button.isChecked() and not window.hover_button.isEnabled()
+    ui.sync()
+    assert ui.js("document.querySelector('#auto').checked && document.querySelector('#auto').disabled")
     window.seek_track(hit.ms)
-    wait_for(lambda: scene.visible_walls == ('+X',) and window.minimap.pose[:2] == tuple(hit.position[:2]))
-    assert slider.value() == 20 and not slider.isEnabled()
+    wait_for(lambda: scene.visible_walls == ('+X',) and np.array_equal(window.display_motion.position, hit.position))
+    ui.sync()
+    assert ui.js("document.querySelector('#flow').disabled && +document.querySelector('#flow').value === .20")
     live_position = window.motion.position.copy()
-    QTest.mouseClick(window.track_live, click)
+    ui.click('#live')
     wait_for(lambda: not scene.visible_walls)
-    assert slider.isEnabled() and slider.value() == 0
+    assert ui.js("!document.querySelector('#flow').disabled && +document.querySelector('#flow').value === 0")
     np.testing.assert_array_equal(window.motion.position, live_position)
 
-QTest.mouseClick(window.home_button, click)
-camera_selector.setCurrentIndex(camera_selector.findData('follow'))
+ui.click('#home')
+ui.camera(0)
 assert scene.camera_mode == 'follow' and scene.view.camera.parallel_projection
 QTest.keyPress(view, Qt.Key.Key_F)
 wait_for(lambda: scene.visible_walls == ('-Z',))
@@ -412,26 +406,26 @@ bounds = lower.GetBounds()
 np.testing.assert_allclose(bounds, (-8.70, 8.70, -5.40, 5.40, floor, floor))
 assert lower.GetMapper().GetInput().GetNumberOfPolys() == 1
 assert window.motion.velocity[2] == 0.
-window.current_heading.setValue(0)
-slider.setValue(20)
+ui.field('heading', 0)
+ui.field('flow', .2)
 wait_for(lambda: window.motion.position[0] > .12)
-assert lower.GetVisibility() and window.status['航行边界'].text() == '高度边界'
+assert lower.GetVisibility() and window.snapshot()['status']['航行边界'] == '高度边界'
 assert lower.GetBounds() == bounds and window.motion.position[2] == floor
 np.testing.assert_allclose(scene.flow_actor.GetPosition()[2], floor - console.HOME_POSITION[2])
 if len(sys.argv) > 2:
     filename = Path(sys.argv[2]).with_name('dive-limit.png')
-    assert window.screen().grabWindow(int(window.winId())).save(str(filename))
+    assert host.grab().save(str(filename))
 QTest.keyRelease(view, Qt.Key.Key_F)
 QTest.keyPress(view, Qt.Key.Key_R)
 wait_for(lambda: not lower.GetVisibility() and window.motion.position[2] > floor)
 QTest.keyRelease(view, Qt.Key.Key_R)
 
-QTest.mouseClick(window.track_record, click)
-QTest.mouseClick(window.track_record, click)
-with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Cancel):
+ui.click('#record')
+ui.click('#record')
+with patch.object(host, 'ask', return_value='cancel'):
     assert not host.close()
 assert window.frame_timer.isActive()
-with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Discard):
+with patch.object(host, 'ask', return_value='discard'):
     host.close()
 assert not window.frame_timer.isActive()
 print('第三人称拖动及角度保持、视角切换、悬停与定点回位、限位、水流、小地图、回放和新旧 CSV 通过')

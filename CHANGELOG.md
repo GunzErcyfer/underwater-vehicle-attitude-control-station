@@ -1,6 +1,10 @@
 # 版本记录
 
-## main 分支
+## [v0.6](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.6)
+
+- 发布 Windows x64 便携版，解压整个文件夹后可离线启动。
+- 用本地 React 界面接入原有的仿真和三维视口，更新艇型选择、状态岛、控制面板、实时曲线、航迹回放、指令日志和确认弹窗。
+- 增加[组件对照数据与复测说明](ui/README.md)，覆盖 3 个 Pro 交互复现与 13 个官方 Clean 组件。
 
 - 在同一窗口加入艇型切换，小海龙六桨艇和回转体 AUV 分别保留艇位、水流和航迹。
 - 加入 900 mm 回转体 AUV 的 Blender 源模型、GLB 和三视图，支持单桨十字尾舵操控、巡航定航向定深及航迹回放。

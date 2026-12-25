@@ -6,7 +6,7 @@
 指定模型：python control_station.py --stl "D:\\models\\vehicle.stl"
 使用方法：按住 W/S 前后，A/D 转向，R 或空格上浮，F 或 Shift 下潜。
           各轴可同时操控，松开停止对应动作。Esc 停机，Home 回起点。
-          调节速度条后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
+          调节速度后等待读数与回执。3D 视图可拖动旋转、滚轮缩放。
 场景坐标：+X 指向船头，+Y 指向左舷，+Z 向上。正俯仰抬头，正偏航右偏，正横滚右舷下沉。
 """
 
@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib import invalidate_caches
 from importlib.util import find_spec
+import json
 import math
 import os
 from pathlib import Path
@@ -34,6 +35,8 @@ APP_DIR = Path(__file__).resolve().parent
 
 
 def prepare_dependencies(install):
+    if getattr(sys, 'frozen', False):
+        return
     cache_root = APP_DIR / '.runtime'
     runtime = cache_root / f'deps-{sys.implementation.cache_tag}-{get_platform()}'
     modules = ('PySide6', 'pyvista', 'pyvistaqt', 'numpy', 'vtkmodules')
@@ -75,13 +78,18 @@ if install_dependencies:
 prepare_dependencies(install_dependencies)
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLocale, QObject, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygonF, QShortcut, QTextCursor
-from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStackedWidget,
-    QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import (QEvent, QEventLoop, QLocale, QObject, QRectF,
+                            Qt, QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import QColor, QPainterPath, QRegion
+from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QVBoxLayout, QWidget
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
+from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
+
+# Chromium 和 PyVista 共用 OpenGL，避免 Qt Quick 的 D3D 合成遮住三维视口。
+QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.OpenGL)
+QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
 
 os.environ['QT_API'] = 'pyside6'
 import pyvista as pv
@@ -691,7 +699,6 @@ class Scene:
     def __init__(self, parent, hull, auv_model=None):
         self.view = QtInteractor(parent, auto_update=False, multi_samples=0,
                                  lighting='none', border=False)
-        self.view.setToolTip('拖动旋转，滚轮缩放，中键拖动平移')
         self.view.set_background('#101e28', top='#203743')
         self.view.disable_depth_peeling()
         self.view.render_window.SetMultiSamples(0)
@@ -990,7 +997,6 @@ class Scene:
             camera.up = (0., 0., 1.)
             self.recenter_chase(motion)
             self.set_water_focus()
-            self.view.setToolTip('左键拖动环绕艇体，松开保留观察角度，滚轮缩放')
             return
         if self.orbit_pose is not None:
             camera.SetPosition(self.orbit_pose[0])
@@ -998,7 +1004,6 @@ class Scene:
             camera.up = self.orbit_pose[2]
             camera.parallel_projection = True
             self.orbit_pose = None
-        self.view.setToolTip('拖动旋转，滚轮缩放，中键拖动平移')
         self.viewport_size = None
         self.fit_viewport()
         follow = mode == 'follow'
@@ -1199,124 +1204,25 @@ class LoopbackTransport(QObject):
 
 
 # ─── 主窗口 ──────────────────────────────────────────────────────────
-STYLE = '''
-QWidget { background: #14232c; color: #dce8ee; font-size: 13px; }
-QWidget#controls { background: #172832; border-right: 1px solid #2f424e; }
-QWidget#controls QLabel, QWidget#controls QWidget#directionPad,
-QWidget#controls QWidget#heavePad { background: transparent; }
-QLabel#section { font-size: 14px; font-weight: 600; color: #eaf3f6; }
-QLabel[muted="true"] { color: #a6b9c3; }
-QLabel#speedValue { color: #9aeadc; font-size: 16px; font-weight: 600; }
-QLabel#statusValue { color: #e7f1f3; }
-QPushButton { background: #223742; border: 1px solid #3b525e; border-radius: 6px;
-              padding: 0 8px; min-height: 36px; color: #e1edf0; }
-QPushButton:hover { background: #2b4652; }
-QPushButton:checked, QPushButton[driving="true"] { background: #194b48; border-color: #6ad3c0; color: #d4fff5; }
-QPushButton:focus { border-color: #b1eefa; }
-QPushButton[stop="true"] { color: #ffd6cb; }
-QSlider { outline: none; }
-QSlider::groove:horizontal { height: 6px; border-radius: 3px; background: #364e5a; }
-QSlider::sub-page:horizontal { background: #6cc6b5; border-radius: 3px; }
-QSlider::handle:horizontal { margin: -5px 0; width: 16px; height: 16px;
-                            border-radius: 8px; background: #c1f3e8; }
-QSlider:focus::handle:horizontal { border: 2px solid #ffffff; }
-QPlainTextEdit { background: #10202a; border: 1px solid #344956; border-radius: 6px;
-                 color: #cee0e7; padding: 6px; selection-background-color: #386a75; }
-QFrame#line { color: #344853; }
-QFrame#sceneStatus { background: #152630; border-top: 1px solid #354a55; }
-QFrame#sceneStatus QLabel { background: transparent; }
-QFrame#sceneStatus QLabel#thrustLegend { color: #ffc46b; }
-QFrame#trackPanel, QFrame#currentBar { background: #152630; border-top: 1px solid #354a55; }
-QFrame#trackPanel QLabel, QFrame#currentBar QLabel { background: transparent; }
-QLabel#currentOverlay { background: #152630; color: white; border: 1px solid #4d6772;
-                        border-radius: 6px; padding: 4px 8px; }
-QFrame#sceneStatus QComboBox, QFrame#trackPanel QComboBox, QFrame#currentBar QAbstractSpinBox,
-QComboBox#vehicleSelector {
-                             background: #223742; border: 1px solid #3b525e;
-                             border-radius: 6px; padding: 0 8px; min-height: 24px; }
-QFrame#sceneStatus QComboBox:focus, QFrame#trackPanel QComboBox:focus, QComboBox#vehicleSelector:focus,
-QFrame#currentBar QAbstractSpinBox:focus { border-color: #b1eefa; }
-QPushButton#seabedToggle, QPushButton#homeButton, QFrame#trackPanel QPushButton {
-    min-height: 22px; max-height: 24px; padding: 0 8px;
-}
-QPushButton#seabedToggle:disabled, QFrame#trackPanel QPushButton:disabled,
-QFrame#trackPanel QComboBox:disabled, QFrame#currentBar QAbstractSpinBox:disabled {
-    color: #92a6ae; border-color: #344956;
-}
-'''
-
-
-def label(text='', name='', muted=False):
-    widget = QLabel(text)
-    widget.setObjectName(name)
-    if muted:
-        widget.setProperty('muted', True)
-    return widget
-
-
-class MiniMap(QWidget):
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.setFixedSize(180, 136)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAccessibleName('俯视小地图')
-        self.area = QRectF(16, 32, 148, 148 * (FLIGHT_MAX[1] - FLIGHT_MIN[1]) / (FLIGHT_MAX[0] - FLIGHT_MIN[0]))
-        self.pose = (*HOME_POSITION[:2], 0., ())
-
-    def set_motion(self, motion):
-        pose = (*motion.position[:2], motion.attitude[1], motion.walls)
-        if pose != self.pose:
-            self.pose = pose
-            self.update()
-
-    def map_point(self, x, y):
-        return QPointF(
-            self.area.left() + (x - FLIGHT_MIN[0]) / (FLIGHT_MAX[0] - FLIGHT_MIN[0]) * self.area.width(),
-            self.area.bottom() - (y - FLIGHT_MIN[1]) / (FLIGHT_MAX[1] - FLIGHT_MIN[1]) * self.area.height(),
-        )
-
-    def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(QColor('#4d6772'))
-            painter.setBrush(QColor('#152630'))
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 6, 6)
-            painter.setPen(QColor('#dce8ee'))
-            painter.drawText(QPointF(12, 22), '小地图')
-            painter.setPen(QColor('#758e9b'))
-            painter.setBrush(QColor('#10202a'))
-            painter.drawRect(self.area)
-
-            x, y, yaw, walls = self.pose
-            edges = ((self.area.topLeft(), self.area.bottomLeft()), (self.area.topRight(), self.area.bottomRight()),
-                     (self.area.bottomLeft(), self.area.bottomRight()), (self.area.topLeft(), self.area.topRight()))
-            painter.setPen(QPen(QColor(THRUST_COLOR), 2.))
-            for face, edge in zip(WALL_FACES, edges):
-                if face in walls:
-                    painter.drawLine(*edge)
-            origin = self.map_point(*HOME_POSITION[:2])
-            painter.setPen(QColor('#a6b9c3'))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(origin, 3., 3.)
-            painter.drawText(QPointF(82, 22), '+X →  +Y ↑')
-
-            painter.translate(self.map_point(x, y))
-            painter.rotate(yaw)
-            painter.setPen(QPen(QColor('#10202a'), 1.5))
-            painter.setBrush(QColor('#9aeadc'))
-            painter.drawPolygon(QPolygonF([QPointF(9, 0), QPointF(-5, -5), QPointF(-3, 0), QPointF(-5, 5)]))
+DEPTH_MIN = round((HOME_POSITION[2] - FLIGHT_MAX[2]) * AUV_LENGTH, 2)
+DEPTH_MAX = round((HOME_POSITION[2] - FLIGHT_MIN[2]) * AUV_LENGTH, 2)
 
 
 class StationPanel(QWidget):
-    def __init__(self, model_path=None, *, auv=False):
-        super().__init__()
+    def __init__(self, model_path=None, *, auv=False, parent=None):
+        super().__init__(parent)
         self.auv = auv
         self.locale = QLocale('zh_CN')
         self.motion = AuvMotion() if auv else Motion()
         self.transport = LoopbackTransport(self)
         self.speed_debounce = QTimer(self, interval=250, singleShot=True)
         self.speed_debounce.timeout.connect(lambda: self.send_command(self.motion.code))
-        self.buttons = {}
+        self.log = deque(maxlen=600)
+        self.track_ms = 0
+        self.events = []
+        self.live_series = deque(maxlen=121)
+        self.series_version = 0
+        self.log_version = 0
         self.held_inputs = {}
         self.track = []
         self.track_start = None
@@ -1324,298 +1230,23 @@ class StationPanel(QWidget):
         self.replay_sample = None
         self.play_origin = None
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.make_controls())
-
         auv_model = AuvModel(model_path or AUV_PATH) if auv else None
         if auv_model is None:
             hull, self.triangle_count = normalized_hull(model_path or STL_PATH)
         else:
             hull, self.triangle_count = None, auv_model.triangle_count
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-        self.scene = Scene(right, hull, auv_model)
-        viewport = QWidget(right)
-        layers = QGridLayout(viewport)
-        layers.setContentsMargins(0, 0, 0, 0)
-        layers.addWidget(self.scene.view, 0, 0)
-        self.minimap = MiniMap(viewport)
-        self.current_overlay = label(name='currentOverlay')
-        self.current_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        inset = QHBoxLayout()
-        inset.setContentsMargins(12, 12, 12, 12)
-        inset.addWidget(self.current_overlay, 0, Qt.AlignmentFlag.AlignTop)
-        inset.addStretch(1)
-        inset.addWidget(self.minimap, 0, Qt.AlignmentFlag.AlignTop)
-        layers.addLayout(inset, 0, 0)
-        right_layout.addWidget(viewport, 1)
-        right_layout.addWidget(self.make_current_bar())
-        right_layout.addWidget(self.make_track_panel())
-        right_layout.addWidget(self.make_scene_status())
-        layout.addWidget(right, 1)
-
+        self.scene = Scene(self, hull, auv_model)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.scene.view)
         self.transport.received.connect(lambda frame: self.log_frame('RX', frame))
-        home = QShortcut(QKeySequence(Qt.Key.Key_Home), self)
-        home.setAutoRepeat(False)
-        home.activated.connect(self.reset_navigation)
         self.scene.apply_motion(self.motion, 0.)
         self.frame_timer = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
         self.frame_timer.timeout.connect(self.on_frame)
         self.last_time = self.sample_start = perf_counter()
         self.frame_count = 0
         self.fps = 0.
-        self.set_track_time(0)
-        self.update_track_controls()
-        self.update_readouts()
         QApplication.instance().installEventFilter(self)
-
-    def make_current_bar(self):
-        bar = QFrame()
-        bar.setObjectName('currentBar')
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(16, 4, 16, 4)
-        row.setSpacing(8)
-        speed_label = label('水流速度', muted=True)
-        self.current_speed_slider = QSlider(Qt.Orientation.Horizontal)
-        self.current_speed_slider.setRange(0, round(MAX_CURRENT_SPEED * 100))
-        self.current_speed_slider.setPageStep(5)
-        self.current_speed_slider.setMinimumWidth(100)
-        self.current_speed_slider.setFixedHeight(24)
-        self.current_speed_slider.setAccessibleName('水流速度，每格 0.01 艇长每秒')
-        self.current_speed_slider.setToolTip('拖动滑条调节水平水流。停桨后航行器仍会随水漂移')
-        self.current_speed_value = label()
-        self.show_current_speed(0.)
-        speed_label.setBuddy(self.current_speed_slider)
-        row.addWidget(speed_label)
-        row.addWidget(self.current_speed_slider, 1)
-        row.addWidget(self.current_speed_value)
-        heading_label = label('流向', muted=True)
-        self.current_heading = QSpinBox()
-        self.current_heading.setRange(0, 359)
-        self.current_heading.setWrapping(True)
-        self.current_heading.setSuffix('°')
-        self.current_heading.setAccessibleName('水流方向，度')
-        self.current_heading.setToolTip('沿场景 +X 为 0°，沿 +Y 为 90°，与艇首朝向无关')
-        heading_label.setBuddy(self.current_heading)
-        row.addWidget(heading_label)
-        row.addWidget(self.current_heading)
-        row.addWidget(label('0° 沿 +X，90° 沿 +Y', muted=True))
-        self.current_heading.setKeyboardTracking(False)
-        for field in (self.current_speed_slider, self.current_heading):
-            field.valueChanged.connect(self.set_current)
-        return bar
-
-    def make_controls(self):
-        panel = QWidget()
-        panel.setObjectName('controls')
-        panel.setFixedWidth(330)
-        contents = QVBoxLayout(panel)
-        contents.setContentsMargins(20, 16, 20, 12)
-        contents.setSpacing(6)
-        vehicle_row = QHBoxLayout()
-        vehicle_label = label('航行器', 'section')
-        self.vehicle_selector = QComboBox()
-        self.vehicle_selector.setObjectName('vehicleSelector')
-        self.vehicle_selector.setAccessibleName('选择航行器')
-        self.vehicle_selector.addItems(VEHICLE_NAMES)
-        self.vehicle_selector.setCurrentIndex(int(self.auv))
-        vehicle_label.setBuddy(self.vehicle_selector)
-        vehicle_row.addWidget(vehicle_label)
-        vehicle_row.addWidget(self.vehicle_selector, 1)
-        contents.addLayout(vehicle_row)
-        contents.addWidget(label('单桨与十字尾舵 · 仿真' if self.auv else '虚拟回环 · 指令与姿态演示', muted=True))
-        contents.addSpacing(5)
-        contents.addWidget(label('推进与转向' if self.auv else '前后与转向', 'section'))
-
-        pad = QWidget()
-        pad.setObjectName('directionPad')
-        pad.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        grid = QGridLayout(pad)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(8)
-        if self.auv:
-            directions = (('FWD', 'STOP', 'BWD'), ('TURN_L', None, 'TURN_R'))
-        else:
-            directions = ((None, 'FWD', None), ('TURN_L', 'STOP', 'TURN_R'), (None, 'BWD', None))
-        for row, codes in enumerate(directions):
-            for column, code in enumerate(codes):
-                if code is not None:
-                    grid.addWidget(self.make_motion_button(code), row, column)
-        self.hover_button = QPushButton('巡航' if self.auv else '悬停')
-        self.hover_button.setObjectName('hoverButton')
-        self.hover_button.setCheckable(True)
-        self.hover_button.setToolTip('按设定油门航行并跟踪航向和深度。手动操控或按 Esc 退出' if self.auv else
-                                    '自动调整至静止并悬停。再次点击、手动操控或按 Esc 可退出')
-        self.hover_button.clicked.connect(self.toggle_hover)
-        mode_cell = (1, 1) if self.auv else (2, 2)
-        grid.addWidget(self.hover_button, *mode_cell)
-        for column in range(3):
-            grid.setColumnStretch(column, 1)
-        contents.addWidget(pad)
-
-        contents.addSpacing(4)
-        contents.addWidget(label('升降', 'section'))
-        heave_pad = QWidget()
-        heave_pad.setObjectName('heavePad')
-        heave_row = QHBoxLayout(heave_pad)
-        heave_row.setContentsMargins(0, 0, 0, 0)
-        heave_row.setSpacing(8)
-        for code in ('UP', 'DOWN'):
-            heave_row.addWidget(self.make_motion_button(code), 1)
-        contents.addWidget(heave_pad)
-        contents.addSpacing(6)
-
-        speed_row = QHBoxLayout()
-        speed_row.addWidget(label('主桨油门' if self.auv else '指令速度', 'section'))
-        self.speed_value = label(f'{self.motion.speed}%', 'speedValue')
-        speed_row.addWidget(self.speed_value, 0, Qt.AlignmentFlag.AlignRight)
-        contents.addLayout(speed_row)
-        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
-        self.speed_slider.setRange(10, 100)
-        self.speed_slider.setValue(self.motion.speed)
-        self.speed_slider.setFixedHeight(24)
-        self.speed_slider.setAccessibleName('主桨油门，百分比' if self.auv else '指令速度，百分比')
-        self.speed_slider.valueChanged.connect(self.set_speed)
-        contents.addWidget(self.speed_slider)
-        if self.auv:
-            self.speed_slider.setToolTip('主桨油门范围 10%–100%')
-            contents.addLayout(self.make_cruise_targets())
-        else:
-            endpoints = QHBoxLayout()
-            endpoints.addWidget(label('10%', muted=True))
-            endpoints.addWidget(label('100%', muted=True), 0, Qt.AlignmentFlag.AlignRight)
-            contents.addLayout(endpoints)
-
-        line = QFrame()
-        line.setObjectName('line')
-        line.setFrameShape(QFrame.Shape.HLine)
-        contents.addWidget(line)
-        self.state_heading = label('实时状态', 'section')
-        contents.addWidget(self.state_heading)
-        table = QGridLayout()
-        table.setVerticalSpacing(4)
-        table.setColumnStretch(1, 1)
-        self.status = {}
-        outputs = ('主桨转速', '方向舵 / 升降舵', '航向 / 相对深度') if self.auv else (
-            '首桨 · 左 / 右', '中桨 · 左 / 右', '尾桨 · 左 / 右')
-        for row, name in enumerate(('当前动作', '位置 X / Y / Z', '航行边界', *outputs,
-                                    '俯仰 / 偏航 / 横滚', '渲染帧率')):
-            table.addWidget(label(name, muted=True), row, 0)
-            value = label(name='statusValue')
-            table.addWidget(value, row, 1, Qt.AlignmentFlag.AlignRight)
-            self.status[name] = value
-        contents.addLayout(table)
-        contents.addSpacing(7)
-
-        contents.addWidget(label('指令日志', 'section'))
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setAccessibleName('指令收发日志')
-        self.log.setPlaceholderText('操作后显示发送报文与回执')
-        self.log.setMaximumBlockCount(600)
-        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.log.setFont(QFont('Consolas', 9))
-        self.log.setMinimumHeight(48)
-        contents.addWidget(self.log, 1)
-        footer = QHBoxLayout()
-        footer.addWidget(label('S 停桨滑行 · Esc 停机' if self.auv else '松开停止对应动作 · Esc 停机', muted=True))
-        footer.addStretch(1)
-        self.home_button = QPushButton('回起点')
-        self.home_button.setObjectName('homeButton')
-        self.home_button.setToolTip('回起点（Home）')
-        self.home_button.clicked.connect(self.reset_navigation)
-        footer.addWidget(self.home_button)
-        contents.addLayout(footer)
-        return panel
-
-    def make_cruise_targets(self):
-        row = QGridLayout()
-        self.target_heading = QSpinBox()
-        self.target_heading.setRange(0, 359)
-        self.target_heading.setWrapping(True)
-        self.target_heading.setSuffix('°')
-        self.target_depth = QDoubleSpinBox()
-        self.target_depth.setRange((HOME_POSITION[2] - FLIGHT_MAX[2]) * AUV_LENGTH,
-                                   (HOME_POSITION[2] - FLIGHT_MIN[2]) * AUV_LENGTH)
-        self.target_depth.setDecimals(2)
-        self.target_depth.setSingleStep(.05)
-        self.target_depth.setSuffix(' m')
-        self.target_depth.setToolTip('以起点为零，向下为正')
-        for column, (name, field, attribute) in enumerate((
-                ('目标航向', self.target_heading, 'target_heading'),
-                ('目标深度', self.target_depth, 'target_depth'))):
-            title = label(name, muted=True)
-            title.setBuddy(field)
-            field.setAccessibleName(name)
-            field.valueChanged.connect(lambda value, key=attribute: setattr(self.motion, key, value))
-            row.addWidget(title, 0, column)
-            row.addWidget(field, 1, column)
-        return row
-
-    def make_motion_button(self, code):
-        name, key, *_ = COMMANDS[code]
-        coast = self.auv and code == 'BWD'
-        if coast:
-            name = '停桨'
-        keys = f'{key} / {EXTRA_KEYS[code][1]}' if code in EXTRA_KEYS else key
-        button = QPushButton(f'{name}  {keys}')
-        button.setAccessibleName(f'{name}（快捷键 {keys}）')
-        immediate = coast or code == 'STOP'
-        button.setToolTip(f'{name}（{keys}）' if immediate else f'按住{name}（{keys}），松开停止')
-        button.setProperty('stop', immediate)
-        if immediate:
-            button.pressed.connect(self.stop_controls)
-        else:
-            button.pressed.connect(lambda: self.press_control(('mouse', code), code))
-            button.released.connect(lambda: self.release_control(('mouse', code)))
-        self.buttons[code] = button
-        return button
-
-    def make_track_panel(self):
-        panel = QFrame()
-        panel.setObjectName('trackPanel')
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(4)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.track_record = QPushButton('开始记录')
-        self.track_record.setCheckable(True)
-        self.track_play = QPushButton('回放')
-        self.track_live = QPushButton('返回实时')
-        self.track_open = QPushButton('打开 CSV')
-        self.track_export = QPushButton('导出 CSV')
-        for button, action in ((self.track_record, self.toggle_recording), (self.track_play, self.toggle_playback),
-                               (self.track_live, self.stop_playback), (self.track_open, self.open_track),
-                               (self.track_export, self.export_track)):
-            button.clicked.connect(action)
-            actions.addWidget(button)
-        actions.addStretch(1)
-        layout.addLayout(actions)
-
-        timeline = QHBoxLayout()
-        timeline.setSpacing(12)
-        self.track_time = label(muted=True)
-        self.track_time.setAccessibleName('当前时间和记录总时长')
-        timeline.addWidget(self.track_time)
-        self.track_slider = QSlider(Qt.Orientation.Horizontal)
-        self.track_slider.setAccessibleName('航迹回放时间轴')
-        self.track_slider.setRange(0, 0)
-        self.track_slider.setSingleStep(100)
-        self.track_slider.setPageStep(1000)
-        self.track_slider.valueChanged.connect(self.seek_track)
-        timeline.addWidget(self.track_slider, 1)
-        self.track_events = QComboBox()
-        self.track_events.setAccessibleName('跳转到航迹事件')
-        self.track_events.activated.connect(self.jump_to_track_event)
-        timeline.addWidget(self.track_events)
-        layout.addLayout(timeline)
-        self.track_events.addItem('无航迹事件')
-        return panel
 
     @property
     def display_motion(self):
@@ -1626,51 +1257,21 @@ class StationPanel(QWidget):
         minutes, remainder = divmod(ms, 60_000)
         return f'{minutes:02}:{remainder // 1000:02}.{remainder // 100 % 10}'
 
-    def set_track_time(self, ms):
-        end = self.track[-1].ms if self.track else 0
-        with QSignalBlocker(self.track_slider):
-            self.track_slider.setMaximum(end)
-            self.track_slider.setValue(ms)
-        self.track_time.setText(f'{self.track_time_text(ms)} / {self.track_time_text(end)}')
-
-    def update_track_controls(self):
-        recording = self.track_start is not None
-        reviewing = self.replay_sample is not None
-        self.track_record.setChecked(recording)
-        self.track_record.setText('结束记录' if recording else '开始记录')
-        self.track_record.setEnabled(not reviewing)
-        self.track_play.setText('暂停回放' if self.play_origin is not None else '回放')
-        self.track_play.setEnabled(len(self.track) > 1 and not recording)
-        self.track_live.setEnabled(reviewing)
-        self.track_open.setEnabled(not recording and not reviewing)
-        self.track_export.setEnabled(bool(self.track) and not recording)
-        self.track_slider.setEnabled(len(self.track) > 1 and not recording)
-        self.track_events.setEnabled(self.track_events.count() > 1 and not recording)
-        for button in (*self.buttons.values(), self.home_button, self.hover_button,
-                       self.current_speed_slider, self.current_heading):
-            button.setEnabled(not reviewing)
-        if self.auv:
-            self.target_heading.setEnabled(not reviewing)
-            self.target_depth.setEnabled(not reviewing)
-        self.state_heading.setText('回放状态' if reviewing else '实时状态')
-
     def replace_track(self, samples):
         self.track = samples
         self.track_dirty = False
         self.scene.clear_track()
-        self.track_events.clear()
-        self.track_events.addItem('无航迹事件')
+        self.events.clear()
+        self.series_version += 1
         for sample in samples:
             self.add_track_visual(sample)
-        self.set_track_time(0)
-        self.update_track_controls()
+        self.track_ms = 0
 
     def add_track_visual(self, sample):
         self.scene.add_track_sample(sample)
         if sample.event:
-            self.track_events.setItemText(0, '航迹事件')
             title = '回起点' if sample.event == 'HOME' else sample.boundary
-            self.track_events.addItem(f'{self.track_time_text(sample.ms)}  {title}', sample.ms)
+            self.events.append(dict(label=f'{self.track_time_text(sample.ms)}  {title}', value=str(sample.ms)))
 
     def capture_track_sample(self, now, force=False, event=''):
         if self.track_start is None:
@@ -1693,9 +1294,10 @@ class StationPanel(QWidget):
                              motion.current_speed, motion.current_heading, motion.walls,
                              motion.water_speed if self.auv else None)
         self.track.append(sample)
+        self.series_version += 1
         self.track_dirty = True
         self.add_track_visual(sample)
-        self.set_track_time(ms)
+        self.track_ms = ms
 
     def toggle_recording(self):
         now = perf_counter()
@@ -1706,7 +1308,6 @@ class StationPanel(QWidget):
             self.replace_track([])
             self.track_start = perf_counter()
             self.capture_track_sample(self.track_start, force=True)
-        self.update_track_controls()
         self.scene.view.setFocus()
 
     def seek_track(self, ms):
@@ -1715,56 +1316,40 @@ class StationPanel(QWidget):
         self.play_origin = None
         self.show_track_sample(ms)
         self.scene.recenter_chase(self.display_motion)
-        self.update_track_controls()
-        self.update_readouts()
-
-    def jump_to_track_event(self, index):
-        ms = self.track_events.itemData(index)
-        if ms is not None:
-            self.seek_track(ms)
 
     def show_track_sample(self, ms):
         if self.replay_sample is None:
             self.stop_controls()
-        self.set_track_time(ms)
+        self.track_ms = ms
         index = max(0, bisect_right(self.track, ms, key=lambda sample: sample.ms) - 1)
         current = self.track[index]
         if index + 1 < len(self.track) and current.ms < ms and self.track[index + 1].event != 'HOME':
             current = current.interpolate(self.track[index + 1], ms)
         self.replay_sample = current
-        self.show_current_settings(current)
 
     def toggle_playback(self):
         if self.play_origin is not None:
             self.play_origin = None
         else:
-            ms = self.track_slider.value()
+            ms = self.track_ms
             if self.replay_sample is None or ms >= self.track[-1].ms:
                 ms = 0
             self.show_track_sample(ms)
             self.scene.recenter_chase(self.display_motion)
             self.play_origin = perf_counter() - ms / 1000.
-        self.update_track_controls()
-        self.update_readouts()
 
     def stop_playback(self):
         self.replay_sample = None
         self.play_origin = None
         self.scene.recenter_chase(self.motion)
-        self.show_current_settings(self.motion)
-        self.set_track_time(0)
-        self.update_track_controls()
-        self.update_readouts()
+        self.track_ms = 0
         self.scene.view.setFocus()
 
     def confirm_track_replacement(self):
         if not self.track_dirty:
             return True
-        buttons = QMessageBox.StandardButton
-        choice = QMessageBox.question(self.window(), '保存航迹',
-                                      f'{VEHICLE_NAMES[self.auv]}的航迹尚未导出。要先保存吗？',
-                                      buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
-        return choice == buttons.Discard or (choice == buttons.Save and self.export_track())
+        choice = self.window().ask('保存航迹', f'{VEHICLE_NAMES[self.auv]}的航迹尚未导出。要先保存吗？', 'save')
+        return choice == 'discard' or (choice == 'save' and self.export_track())
 
     def open_track(self):
         filename, _ = QFileDialog.getOpenFileName(self, '打开航迹', '', '航迹 CSV (*.csv)')
@@ -1773,7 +1358,7 @@ class StationPanel(QWidget):
         try:
             samples = read_track_csv(Path(filename), auv=self.auv)
         except (OSError, ValueError, csv.Error) as error:
-            QMessageBox.warning(self, '无法打开航迹', str(error))
+            self.window().ask('无法打开航迹', str(error))
             return
         if self.confirm_track_replacement():
             self.replace_track(samples)
@@ -1788,9 +1373,8 @@ class StationPanel(QWidget):
         destination = Path(filename)
         if not destination.suffix:
             destination = destination.with_suffix('.csv')
-        if destination.exists() and QMessageBox.question(parent, '覆盖航迹', f'要替换 {destination.name} 吗？',
-                                                            defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return False
+        if destination.exists() and parent.ask('覆盖航迹', f'要替换 {destination.name} 吗？', 'overwrite') != 'overwrite':
+            return False
         temporary = None
         try:
             with NamedTemporaryFile('w', dir=destination.parent, encoding='utf-8-sig', newline='', delete=False) as file:
@@ -1800,7 +1384,7 @@ class StationPanel(QWidget):
                 writer.writerows(sample.row() for sample in self.track)
             temporary.replace(destination)
         except (OSError, csv.Error) as error:
-            QMessageBox.warning(parent, '无法导出航迹', str(error))
+            parent.ask('无法导出航迹', str(error))
             return False
         finally:
             if temporary:
@@ -1809,43 +1393,6 @@ class StationPanel(QWidget):
         self.track_dirty = False
         return True
 
-    def make_scene_status(self):
-        bar = QFrame()
-        bar.setObjectName('sceneStatus')
-        bar.setFixedHeight(34)
-        row = QHBoxLayout(bar)
-        row.setContentsMargins(16, 0, 16, 0)
-        row.setSpacing(10)
-        self.scene_command = label()
-        self.scene_speed = label(muted=True)
-        row.addWidget(self.scene_command)
-        row.addWidget(self.scene_speed)
-        legend = label('→ 仿真推力', 'thrustLegend')
-        legend.setToolTip('箭头沿尾桨轴线，长度随仿真转速变化' if self.auv else
-                          '箭头沿每个导管的轴线指向艇体受力方向，长度随仿真转速变化')
-        row.addWidget(legend)
-        row.addStretch(1)
-        self.camera_selector = QComboBox()
-        self.camera_selector.setAccessibleName('相机视角')
-        self.camera_selector.setToolTip('选择位置跟随、艇尾第三人称或固定全景')
-        for title, camera_mode in (('位置跟随', 'follow'), ('第三人称', 'chase'), ('固定全景', 'fixed')):
-            self.camera_selector.addItem(title, camera_mode)
-        self.camera_selector.currentIndexChanged.connect(
-            lambda index: self.scene.set_camera_mode(self.camera_selector.itemData(index), self.display_motion)
-        )
-        row.addWidget(self.camera_selector)
-        mode = QPushButton('海底')
-        mode.setObjectName('seabedToggle')
-        mode.setAccessibleName('切换海底场景与网格')
-        mode.setToolTip(self.scene.seabed_error or '切换海底场景与网格')
-        mode.setCheckable(True)
-        mode.setEnabled(self.scene.seabed is not None)
-        mode.setChecked(self.scene.seabed_enabled)
-        mode.toggled.connect(self.scene.set_seabed_visible)
-        row.addWidget(mode)
-        row.addWidget(label(f'{self.locale.toString(self.triangle_count)} 个三角面', muted=True))
-        return bar
-
     def reset_navigation(self):
         if self.replay_sample is not None:
             return
@@ -1853,7 +1400,6 @@ class StationPanel(QWidget):
         self.motion.reset_navigation()
         self.scene.recenter_chase(self.motion)
         self.capture_track_sample(perf_counter(), force=True, event='HOME')
-        self.update_readouts()
 
     def press_control(self, source, code):
         if self.replay_sample is None and source not in self.held_inputs:
@@ -1886,17 +1432,8 @@ class StationPanel(QWidget):
         if code == self.motion.code:
             return
         self.speed_debounce.stop()
-        previous = set(self.motion.actions)
         self.motion.set_command(code)
         self.capture_track_sample(perf_counter(), force=True)
-        current = set(self.motion.actions)
-        for action in previous ^ current:
-            button = self.buttons[action]
-            button.setProperty('driving', action in current)
-            button.style().unpolish(button)
-            button.style().polish(button)
-            button.update()
-        self.update_readouts()
         self.send_command(code)
 
     def eventFilter(self, watched, event):
@@ -1925,14 +1462,27 @@ class StationPanel(QWidget):
             self.stop_controls()
         if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             return super().eventFilter(watched, event)
-        if not isinstance(watched, QWidget) or (watched not in (host, self) and not self.isAncestorOf(watched)):
+        if not isinstance(watched, QWidget) or watched.window() is not host:
             return super().eventFilter(watched, event)
 
         key = event.key()
         source = ('key', key, event.nativeScanCode() if key == Qt.Key.Key_Shift else 0)
+        # 在三维画面和页面之间切换焦点时，必须释放原地按下的键。
+        if source not in self.held_inputs and (watched is host.web or host.web.isAncestorOf(watched)):
+            if key == Qt.Key.Key_Escape:
+                if kind == QEvent.Type.KeyPress:
+                    self.stop_controls()
+                return False
+            if host.covered or host.waiting or (host.editing and key in (Qt.Key.Key_Home, Qt.Key.Key_Shift, Qt.Key.Key_Space)):
+                return False
         modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
         if event.modifiers() & modifiers and source not in self.held_inputs:
             return super().eventFilter(watched, event)
+        if key == Qt.Key.Key_Home:
+            if kind == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                self.reset_navigation()
+            event.accept()
+            return True
         if key not in MOTION_KEYS and key != Qt.Key.Key_Escape:
             # 旧键不再作为指令，也不让三维视图的默认 Q 键关闭窗口。
             if watched is self.scene.view and key in (Qt.Key.Key_Q, Qt.Key.Key_E):
@@ -1953,31 +1503,14 @@ class StationPanel(QWidget):
 
     def set_speed(self, speed):
         self.motion.speed = speed
-        self.speed_value.setText(f'{speed}%')
         if self.motion.code not in ('STOP', 'HOVER'):
             self.speed_debounce.start()
 
-    def set_current(self):
-        self.motion.set_current(self.current_speed_slider.value() / 100., self.current_heading.value())
-        self.show_current_speed(self.motion.current_speed)
+    def set_current(self, speed, heading):
+        self.motion.set_current(speed, heading)
         self.capture_track_sample(perf_counter(), force=True)
         if self.motion.code == 'HOVER':
-            self.update_readouts()
             self.speed_debounce.start()
-
-    def show_current_speed(self, speed):
-        value = f'{self.locale.toString(speed, "f", 2)} 艇长/s'
-        self.current_speed_value.setText(value)
-        self.current_overlay.setText(f'水流 {value}')
-        self.current_overlay.setVisible(speed > 0.)
-
-    def show_current_settings(self, motion):
-        for field, value in ((self.current_speed_slider, round(motion.current_speed * 100)),
-                             (self.current_heading, motion.current_heading)):
-            if field.value() != value:
-                with QSignalBlocker(field):
-                    field.setValue(value)
-        self.show_current_speed(motion.current_speed)
 
     def send_command(self, code):
         """唯一的发送入口。HOVER 帧用于本地仿真回环。"""
@@ -1990,8 +1523,8 @@ class StationPanel(QWidget):
         self.transport.send(frame)
 
     def log_frame(self, direction, frame):
-        self.log.appendPlainText(f'{direction}  {frame}')
-        self.log.moveCursor(QTextCursor.MoveOperation.End)
+        self.log.append(f'{direction}  {frame}')
+        self.log_version += 1
 
     def update_attitude(self, pitch, yaw, roll):
         """叠加外部姿态，单位为度。必须在 GUI 线程调用，跨线程用 Qt 信号转发。"""
@@ -2000,7 +1533,7 @@ class StationPanel(QWidget):
             raise ValueError('姿态角必须是有限数值。')
         self.motion.external_attitude[:] = adjustment
 
-    def update_readouts(self):
+    def snapshot(self):
         motion = self.display_motion
         hovering = motion.code == 'HOVER'
         cruising = motion.code == 'CRUISE'
@@ -2018,44 +1551,98 @@ class StationPanel(QWidget):
             display = '停桨滑行' if self.auv and water_speed > .01 else '待机'
         else:
             display = ' + '.join(COMMANDS[action][0] for action in motion.code.split('+'))
-        self.hover_button.setChecked(hovering or cruising)
-        self.speed_slider.setEnabled(self.replay_sample is None and not hovering)
-        with QSignalBlocker(self.speed_slider):
-            self.speed_slider.setValue(motion.speed)
-        self.speed_value.setText(f'{motion.speed}%')
+        status = {}
         if hovering:
             auto_percent = self.locale.toString(round(100. * abs(float(motion.rpm.mean())) / RPM_LIMIT))
-            self.status['当前动作'].setText(f'{display} · 推力 {auto_percent}%')
+            status['当前动作'] = f'{display} · 推力 {auto_percent}%'
         else:
-            self.status['当前动作'].setText(display)
+            status['当前动作'] = display
         offset = motion.position - HOME_POSITION
-        self.status['位置 X / Y / Z'].setText(' / '.join(
-            self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset))
-        self.status['航行边界'].setText(motion.boundary or '—')
+        status['位置 X / Y / Z'] = ' / '.join(
+            self.locale.toString(0. if abs(value) < .005 else value, 'f', 2) for value in offset)
+        status['航行边界'] = motion.boundary or '—'
         if self.auv:
-            self.status['主桨转速'].setText(f'{self.locale.toString(round(motion.rpm[0]))} rpm')
-            self.status['方向舵 / 升降舵'].setText(' / '.join(
-                f'{self.locale.toString(angle, "f", 1)}°' for angle in motion.angles[1:]))
+            status['主桨转速'] = f'{self.locale.toString(round(motion.rpm[0]))} rpm'
+            status['方向舵 / 升降舵'] = ' / '.join(
+                f'{self.locale.toString(angle, "f", 1)}°' for angle in motion.angles[1:])
             depth = (HOME_POSITION[2] - motion.position[2]) * AUV_LENGTH
             depth = 0. if abs(depth) < .005 else depth
             heading = round(motion.attitude[1]) % 360
-            self.status['航向 / 相对深度'].setText(f'{heading}° / {self.locale.toString(depth, "f", 2)} m')
+            status['航向 / 相对深度'] = f'{heading}° / {self.locale.toString(depth, "f", 2)} m'
         else:
             for station, right, left in zip(('尾', '中', '首'), motion.rpm[0::2], motion.rpm[1::2]):
                 values = []
                 for rpm in (left, right):
                     sign = '+' if rpm >= .5 else '−' if rpm <= -.5 else ''
                     values.append(f'{sign}{self.locale.toString(round(abs(rpm)))}')
-                self.status[f'{station}桨 · 左 / 右'].setText(f'{values[0]} / {values[1]} rpm')
-        self.status['俯仰 / 偏航 / 横滚'].setText(' / '.join(
+                status[f'{station}桨 · 左 / 右'] = f'{values[0]} / {values[1]} rpm'
+        status['俯仰 / 偏航 / 横滚'] = ' / '.join(
             f'{self.locale.toString(0. if abs(value) < .05 else value, "f", 1)}°'
-            for value in motion.attitude))
-        self.status['渲染帧率'].setText(f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—')
-        self.scene_command.setText(f'回放 · {display}' if self.replay_sample is not None else display)
-        if self.auv:
-            self.scene_speed.setText(f'对水航速 {self.locale.toString(water_speed * AUV_LENGTH, "f", 2)} m/s')
-        else:
-            self.scene_speed.setText(f'航速 {self.locale.toString(motion.effective_speed, "f", 2)} 艇长/s')
+            for value in motion.attitude)
+        status['渲染帧率'] = f'{self.locale.toString(self.fps, "f", 1)} fps' if self.fps else '—'
+        bounds = (motion.position - FLIGHT_MIN) / (FLIGHT_MAX - FLIGHT_MIN)
+        end = self.track[-1].ms if self.track else 0
+        return dict(
+            auv=self.auv, action=motion.code, status=status,
+            camera=self.scene.camera_mode, seabed=self.scene.seabed_enabled,
+            seabedError='' if self.scene.seabed else self.scene.seabed_error,
+            triangles=self.locale.toString(self.triangle_count),
+            speed=motion.speed, velocity=motion.effective_speed,
+            water=water_speed * AUV_LENGTH, flow=motion.current_speed, heading=motion.current_heading,
+            targetHeading=getattr(self.motion, 'target_heading', 0),
+            depth=getattr(self.motion, 'target_depth', 0), minDepth=DEPTH_MIN, maxDepth=DEPTH_MAX,
+            x=bounds[0], y=1 - bounds[1], yaw=motion.attitude[1], walls=motion.walls,
+            recording=self.track_start is not None, playing=self.play_origin is not None,
+            review=self.replay_sample is not None, dirty=self.track_dirty,
+            ms=self.track_ms, end=end, samples=len(self.track))
+
+    def chart(self):
+        if not self.track:
+            return list(self.live_series)
+        # 长航迹按时间顺序抽样，定位仍使用完整毫秒数据。
+        count = min(320, len(self.track))
+        indices = np.linspace(0, len(self.track) - 1, count, dtype=int)
+        samples = (self.track[i] for i in indices)
+        return [(sample.ms, sample.effective_speed, sample.current_speed) for sample in samples]
+
+    def dispatch(self, name, value=None):
+        if name == 'camera' and value in ('follow', 'chase', 'fixed'):
+            self.scene.set_camera_mode(value, self.display_motion)
+        elif name == 'seabed' and self.scene.seabed is not None:
+            self.scene.set_seabed_visible(bool(value))
+        elif name == 'release':
+            self.release_control(('web', value))
+        elif name == 'stop':
+            self.stop_controls()
+        elif name == 'play' and len(self.track) > 1 and self.track_start is None:
+            self.toggle_playback()
+        elif name == 'seek' and len(self.track) > 1 and self.track_start is None:
+            self.seek_track(max(0, min(round(value), self.track[-1].ms)))
+        elif name == 'live' and self.replay_sample is not None:
+            self.stop_playback()
+        elif name == 'export' and self.track and self.track_start is None:
+            self.export_track()
+        elif self.replay_sample is None:
+            if name == 'record':
+                self.toggle_recording()
+            elif name == 'open' and self.track_start is None:
+                self.open_track()
+            elif name == 'press' and value[1] in ACTION_AXIS:
+                self.press_control(('web', value[0]), value[1])
+            elif name == 'home':
+                self.reset_navigation()
+            elif name == 'auto':
+                self.toggle_hover(bool(value))
+            elif name == 'speed' and self.motion.code != 'HOVER':
+                self.set_speed(min(100, max(10, round(value))))
+            elif name == 'flow':
+                self.set_current(min(MAX_CURRENT_SPEED, max(0., round(value, 2))), self.motion.current_heading)
+            elif name == 'heading':
+                self.set_current(self.motion.current_speed, round(value) % 360)
+            elif self.auv and name == 'targetHeading':
+                self.motion.target_heading = round(value) % 360
+            elif self.auv and name == 'depth':
+                self.motion.target_depth = min(DEPTH_MAX, max(DEPTH_MIN, round(value, 2)))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2078,16 +1665,15 @@ class StationPanel(QWidget):
             self.show_track_sample(ms)
             if ms == end:
                 self.play_origin = None
-                self.update_track_controls()
-                self.update_readouts()
         elif self.replay_sample is None:
             self.motion.advance(dt)
             self.capture_track_sample(now)
         motion = self.display_motion
-        walls_changed = motion.walls != self.scene.visible_walls
+        if not self.track and (not self.live_series or now * 1000 - self.live_series[-1][0] >= 100):
+            self.live_series.append((round(now * 1000), motion.effective_speed, motion.current_speed))
+            self.series_version += 1
         self.scene.fit_viewport()
         self.scene.apply_motion(motion, dt)
-        self.minimap.set_motion(motion)
         self.scene.view.render()
         self.frame_count += 1
         end = perf_counter()
@@ -2096,8 +1682,6 @@ class StationPanel(QWidget):
             self.fps = self.frame_count / elapsed
             self.frame_count = 0
             self.sample_start = end
-        if walls_changed or elapsed >= .40:
-            self.update_readouts()
 
     def pause_station(self):
         self.stop_controls()
@@ -2105,7 +1689,6 @@ class StationPanel(QWidget):
             self.capture_track_sample(perf_counter(), force=True)
             self.track_start = None
         self.play_origin = None
-        self.update_track_controls()
 
     def shutdown(self):
         QApplication.instance().removeEventFilter(self)
@@ -2114,55 +1697,191 @@ class StationPanel(QWidget):
         self.scene.view.close()
 
 
+class Bridge(QObject):
+    state = Signal(str)
+    prompt = Signal(str)
+
+    @Slot(str)
+    def receive(self, message):
+        command, value, vehicle = json.loads(message)
+        host = self.parent()
+        if command == 'ready':
+            host.ready = True
+            host.publish(full=True)
+        elif command == 'viewport':
+            host.place_view(*value)
+        elif command == 'overlay':
+            host.cover_scene(value)
+        elif command == 'editing':
+            host.editing = value
+        elif command == 'answer' and host.waiting:
+            host.answer = value
+            host.waiting.quit()
+        elif not host.waiting:
+            # 先让 WebChannel 返回，再打开可能进入嵌套事件循环的文件窗口。
+            QTimer.singleShot(0, host, lambda: host.command(command, value, vehicle))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, model_path=None, *, auv=False):
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
-        self.resize(1200, 800)
+        self.resize(1280, 836)
         self.setMinimumSize(920, 690)
-        self.setStyleSheet(STYLE)
         self.model_paths = {auv: model_path}
         self.stations = {}
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
-        self.stack.setCurrentWidget(self.station_for(auv))
+        self.station = None
+        self.ready = self.covered = self.busy = self.editing = False
+        self.waiting = None
+        self.start_error = ''
+        self.view_rect = None
+        self.last_versions = None
+        self.surface = QWidget()
+        self.setCentralWidget(self.surface)
+        self.web = QWebEngineView(self.surface)
+        self.surface.setObjectName('surface')
+        self.surface.setStyleSheet('QWidget#surface {background:#fafafa}')
+        self.web.page().setBackgroundColor(QColor(Qt.GlobalColor.transparent))
+        self.web.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.web.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
+        self.web.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
+        self.web.settings().setAttribute(QWebEngineSettings.WebAttribute.NavigateOnDropEnabled, False)
+        layout = QVBoxLayout(self.surface)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.web)
+        self.channel = QWebChannel(self)
+        self.bridge = Bridge(self)
+        self.channel.registerObject('station', self.bridge)
+        self.web.page().setWebChannel(self.channel)
+        self.web.page().renderProcessTerminated.connect(self.recover)
+        try:
+            self.station = self.station_for(auv)
+        except (OSError, ValueError) as error:
+            self.start_error = str(error)
+        self.web.load(QUrl.fromLocalFile(str(APP_DIR / 'ui' / 'index.html')))
+        self.timer = QTimer(self, interval=80)
+        self.timer.timeout.connect(self.publish)
+        self.timer.start()
 
-    @property
-    def station(self):
-        return self.stack.currentWidget()
+    def recover(self, status, code):
+        self.ready = self.covered = self.editing = False
+        if self.station:
+            self.station.pause_station()
+        if self.waiting:
+            self.waiting.quit()
+        self.web.reload()
 
     def station_for(self, auv):
         if auv not in self.stations:
-            station = StationPanel(self.model_paths.get(auv), auv=auv)
-            self.stack.addWidget(station)
-            self.stations[auv] = station
-            station.vehicle_selector.currentIndexChanged.connect(self.switch_vehicle)
+            panel = StationPanel(self.model_paths.get(auv), auv=auv, parent=self.surface)
+            self.stations[auv] = panel
         return self.stations[auv]
 
-    def switch_vehicle(self, index):
-        current = self.station
-        auv = bool(index)
-        if current.auv == auv:
+    def place_view(self, x, y, width, height):
+        self.view_rect = (x, y, width, height)
+        panel = self.station
+        if not panel or self.covered:
             return
-        with QSignalBlocker(current.vehicle_selector):
-            current.vehicle_selector.setCurrentIndex(int(current.auv))
+        panel.setGeometry(*self.view_rect)
+        shape = QPainterPath()
+        shape.addRoundedRect(QRectF(panel.rect()), 10, 10)
+        panel.setMask(QRegion(shape.toFillPolygon().toPolygon()))
+        self.web.setMask(QRegion(self.surface.rect()).subtracted(panel.mask().translated(panel.pos())))
+        panel.show()
+        panel.raise_()
+
+    def cover_scene(self, covered):
+        # 顶层弹窗打开时，透明网页接管鼠标，三维场景在下层继续渲染。
+        if not self.station or not self.view_rect or self.covered == covered:
+            return
+        self.covered = covered
+        if covered:
+            self.web.clearMask()
+            self.station.lower()
+            self.web.raise_()
+            self.web.setFocus()
+        else:
+            self.place_view(*self.view_rect)
+
+    def switch_vehicle(self, auv):
+        if self.station.auv == auv:
+            return
         try:
             destination = self.station_for(auv)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '无法切换航行器', str(error))
+            self.ask('无法切换航行器', str(error))
             return
-        current.pause_station()
-        self.stack.setCurrentWidget(destination)
-        destination.vehicle_selector.setFocus()
+        self.station.pause_station()
+        self.station.hide()
+        self.station = destination
+        if self.view_rect:
+            self.place_view(*self.view_rect)
+        self.web.setFocus()
+
+    def command(self, name, value, vehicle):
+        if not self.station or vehicle != self.station.auv:
+            return
+        if (self.busy or self.waiting) and name not in ('stop', 'release'):
+            return
+        if name in ('stop', 'release'):
+            self.station.dispatch(name, value)
+            self.publish()
+            return
+        self.busy = True
+        try:
+            if name == 'vehicle':
+                self.switch_vehicle(bool(value))
+            else:
+                self.station.dispatch(name, value)
+        finally:
+            self.busy = False
+        self.publish()
+
+    def publish(self, full=False):
+        if not self.ready:
+            return
+        if self.start_error:
+            self.bridge.state.emit(json.dumps(dict(error=self.start_error)))
+            self.timer.stop()
+            return
+        panel = self.station
+        state = panel.snapshot()
+        versions = (panel.auv, panel.series_version, panel.log_version, len(panel.events))
+        last = self.last_versions
+        refresh = full or not last or last[0] != versions[0]
+        if refresh or last[1] != versions[1]:
+            state['series'] = panel.chart()
+        if refresh or last[2] != versions[2]:
+            state['log'] = list(panel.log)
+        if refresh or last[3] != versions[3] or (panel.track and last[1] != versions[1] and panel.track_start is None):
+            state['events'] = panel.events
+        self.last_versions = versions
+        self.bridge.state.emit(json.dumps(state, ensure_ascii=False))
+
+    def ask(self, title, text, mode='notice'):
+        if self.waiting or not self.ready:
+            return 'cancel'
+        self.answer = 'cancel'
+        self.waiting = QEventLoop()
+        self.bridge.prompt.emit(json.dumps(dict(title=title, text=text, mode=mode)))
+        self.waiting.exec()
+        self.waiting = None
+        return self.answer
 
     def closeEvent(self, event):
-        self.station.pause_station()
-        for station in self.stations.values():
-            if not station.confirm_track_replacement():
+        if self.waiting or self.busy:
+            event.ignore()
+            return
+        if self.station:
+            self.station.pause_station()
+        for panel in self.stations.values():
+            if not panel.confirm_track_replacement():
                 event.ignore()
                 return
-        for station in self.stations.values():
-            station.shutdown()
+        self.timer.stop()
+        self.ready = False
+        for panel in self.stations.values():
+            panel.shutdown()
         super().closeEvent(event)
 
 
@@ -2171,19 +1890,19 @@ def main():
     parser = argparse.ArgumentParser(description=WINDOW_TITLE)
     parser.add_argument('--stl', type=Path, metavar='模型路径', help='指定小海龙 STL 文件')
     parser.add_argument('--vehicle', choices=('xiaohailong', 'auv'), default='xiaohailong', help='选择仿真艇型')
+    if getattr(sys, 'frozen', False):
+        parser.add_argument('--self-test', type=Path, help=argparse.SUPPRESS)
     argument = parser.parse_args()
     auv = argument.vehicle == 'auv'
     if auv and argument.stl is not None:
         parser.error('--stl 适用于小海龙模式')
     model_path = AUV_PATH if auv else argument.stl or STL_PATH
     app = QApplication([sys.argv[0]])
-    app.setFont(QFont('Microsoft YaHei UI', 10))
-    try:
-        window = MainWindow(model_path, auv=auv)
-    except (OSError, ValueError) as error:
-        QMessageBox.critical(None, WINDOW_TITLE, f'无法载入模型。\n\n{model_path}\n\n{error}')
-        return 1
+    window = MainWindow(model_path, auv=auv)
     window.show()
+    if getattr(argument, 'self_test', None):
+        import frozen_check
+        frozen_check.start(window, argument.self_test)
     return app.exec()
 
 
