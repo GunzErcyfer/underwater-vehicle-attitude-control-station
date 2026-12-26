@@ -26,7 +26,20 @@ class Controls:
         self.host.publish()
         QTest.qWait(95)
 
+    def reveal(self, selector):
+        dock = self.js(f"""(() => {{
+          const target = document.querySelector('{selector}')?.closest('.inside[inert]')
+          if(!target) return ''
+          const name = target.closest('.floating').classList[1]
+          target.parentElement.querySelector('.unfold').click()
+          return name
+        }})()""")
+        if dock:
+            QTest.qWait(650)
+            assert self.js(f"document.querySelector('.{dock}').classList.contains('expanded')")
+
     def click(self, selector):
+        self.reveal(selector)
         assert self.js(f"""(() => {{
           const el=document.querySelector('{selector}');
           if(!el||el.disabled) return false;
@@ -36,6 +49,7 @@ class Controls:
         QTest.qWait(100)
 
     def field(self, name, value):
+        self.reveal("#" + name)
         self.js(f"""(() => {{
           const el=document.getElementById('{name}');
           el.focus();
@@ -60,8 +74,19 @@ class Controls:
 
     def check_layout(self):
         self.sync()
-        assert self.js("""['.pad','#scene','#record','#live','#open','#export','.area','#flow','#map','#log']
-          .every(id=>{let r=document.querySelector(id).getBoundingClientRect();
-          return r.width>0 && r.height>0 && r.left>=0 && r.top>=0 && r.right<=innerWidth && r.bottom<=innerHeight+1})"""), self.js(
-            "JSON.stringify([...document.querySelectorAll('#scene,#map,#log,#export')].map(n=>[n.id,n.getBoundingClientRect().bottom,innerHeight]))")
-        assert self.host.surface.rect().contains(self.host.station.geometry())
+        before = self.js("Array.from(document.querySelectorAll('.floating.expanded'), e=>e.classList[1]).join(',')")
+        for group in (['.pad','#home'], ['#flow','#speed'], ['#map','#log'], ['#record','#live','#open','#export','.area']):
+            self.reveal(group[0])
+            QTest.qWait(70)
+            for selector in group:
+                assert self.js(f"""(()=>{{
+                  const el=document.querySelector('{selector}'),r=el.getBoundingClientRect()
+                  return el.checkVisibility() && r.width>0 && r.height>0 && r.left>=0 && r.top>=0
+                    && r.right<=innerWidth+1 && r.bottom<=innerHeight+1
+                    && el.closest('.floating').contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))
+                }})()"""), selector
+        for name in ('voyage', 'telemetry', 'tunings', 'pilot'):
+            if self.js(f"document.querySelector('.{name}').classList.contains('expanded')") != (name in before.split(',')):
+                self.click('.'+name+(' .unfold' if name in before.split(',') else ' .fold-back'))
+        QTest.qWait(650)
+        assert self.host.surface.rect() == self.host.station.geometry()

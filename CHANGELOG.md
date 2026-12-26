@@ -1,5 +1,12 @@
 # 版本记录
 
+## [v0.7](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.7)
+
+- 三维视口铺满窗口，控制、参数、航迹和状态可各自收起。鼠标在悬浮控件之间可直接拖动场景。
+- 航迹展开为横向曲线与回放区。窄窗口调节深度和航向时保留完整数值。
+- 修正状态岛的宽度测量、菜单设置间距和焦点反馈。提供[逐帧复测与像素差分](ui/README.md)。
+- 更新 Windows x64 便携包，保留双艇型、独立航迹及新旧 CSV 兼容性。
+
 ## [v0.6](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.6)
 
 - 发布 Windows x64 便携版，解压整个文件夹后可离线启动。

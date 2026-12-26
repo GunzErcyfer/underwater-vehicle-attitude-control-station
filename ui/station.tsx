@@ -13,6 +13,7 @@ import {Select} from './affectui/select-clean'
 import {Separator} from './affectui/separator-clean'
 import {Switch} from './affectui/switch-clean'
 import {Tooltip} from './affectui/tooltip-clean'
+import {FloatingIsland, SymbolIcon, Viewport} from './islands'
 import {AgentIsland, ModelPicker, KpiChart} from './pro'
 import {clock, connect, send, type State, type Prompt} from './bridge'
 
@@ -40,14 +41,8 @@ function Controls({s}:{s:State}) {
     e.currentTarget.setPointerCapture(e.pointerId)
     drive(code,'ptr'+e.pointerId)
   }
-  function field(id:'flow'|'heading'|'depth'|'targetHeading'|'speed',label:string,unit:string,min:number,max:number,step=1) {
-    return <div className={'field '+id}><label htmlFor={id}>{label}</label>
-      <NumberInput size="sm" id={id} aria-label={label} locale="zh-CN" min={min} max={max} unit={unit} step={step}
-      formatOptions={{minimumFractionDigits:step<1?2:0}} disabled={s.review||(id==='speed'&&s.action==='HOVER')}
-      value={s[id]} onValueChange={v=>{if(v!==null)send(id,v)}}/></div>
-  }
   return <Card>
-    <CardHeader title="航行控制" action={<Switch label={s.auv?'巡航':'悬停'} placement="end" id="auto"
+    <CardHeader icon={<SymbolIcon name="pilot"/>} title="航行控制" action={<Switch label={s.auv?'巡航':'悬停'} placement="end" id="auto"
       checked={auto} disabled={s.review} onChange={e=>send('auto',e.currentTarget.checked)}/>}/>
     <CardContent>
       <div className="pad">
@@ -70,7 +65,18 @@ function Controls({s}:{s:State}) {
         <Button size={compact?'sm':'md'} variant="ghost" id="home" disabled={s.review} onClick={()=>send('home')}>回起点 <Kbd keys="home"/></Button>
       </div>
     </CardContent>
-    <Separator/>
+  </Card>
+}
+
+function Settings({s}:{s:State}){
+  function field(id:'flow'|'heading'|'depth'|'targetHeading'|'speed',label:string,unit:string,min:number,max:number,step=1) {
+    return <div className={'field '+id}><label htmlFor={id}>{label}</label>
+      <NumberInput size="sm" id={id} aria-label={label} locale="zh-CN" min={min} max={max} unit={unit} step={step}
+      formatOptions={{minimumFractionDigits:step<1?2:0}} disabled={s.review||(id==='speed'&&s.action==='HOVER')}
+      value={s[id]} onValueChange={v=>{if(v!==null)send(id,v)}}/></div>
+  }
+  return <Card>
+    <CardHeader title="航行参数" icon={<SymbolIcon name="tunings"/>}/>
     <CardContent className="settings">
       {field('speed',s.auv?'主桨油门':'指令速度','%',10,100)}
       {s.auv&&<div className="pair">
@@ -101,12 +107,13 @@ function MapView({s}:{s:State}) {
 
 function Status({s,logs}:{s:State,logs:()=>void}) {
   const boundary=s.status['航行边界']
-  return <Card className="telemetry">
-    <CardHeader title={s.review?'回放状态':'实时状态'} action={<Badge tone={boundary==='—'?'success':'warning'} dot>
+  return <Card>
+
+    <CardHeader icon={<SymbolIcon name="telemetry"/>} title={s.review?'回放状态':'实时状态'} action={<Badge tone={boundary==='—'?'success':'warning'} dot>
       {boundary==='—'?'航区内':boundary}</Badge>}/>
     <CardContent>
-      <dl>{Object.entries(s.status).filter(([k])=>!['航行边界','渲染帧率'].includes(k)).map(([k,v])=>
-        <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+      <ScrollArea className="readings" aria-label="状态读数"><dl>{Object.entries(s.status).filter(([k])=>!['航行边界','渲染帧率'].includes(k)).map(([k,v])=>
+        <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></ScrollArea>
     </CardContent>
     <Separator/>
     <CardFooter>
@@ -119,13 +126,16 @@ function Status({s,logs}:{s:State,logs:()=>void}) {
         </div>
       </div>
     </CardFooter>
+    <Separator/>
+    <div className="stats-line" title="橙色箭头为仿真推力">{s.triangles} 个三角面<span>{s.status['渲染帧率']}</span></div>
   </Card>
 }
 
 function Track({s}:{s:State}) {
   return <Card className="track">
-    <CardHeader title="航迹" action={<Badge live={s.recording||s.playing} tone={s.recording?'danger':s.review?'info':'neutral'}>
+    <CardHeader icon={<SymbolIcon name="voyage"/>} title="航迹" action={<Badge live={s.recording||s.playing} tone={s.recording?'danger':s.review?'info':'neutral'}>
       {s.recording?'记录中':s.review?s.playing?'回放中':'已暂停':s.dirty?'未导出':s.samples?s.samples+' 个采样点':'未记录'}</Badge>}/>
+    <KpiChart s={s}/>
     <CardContent className="transport">
       <div className="line">
         <span>{clock(s.ms)} / {clock(s.end)}</span>
@@ -147,68 +157,64 @@ function Track({s}:{s:State}) {
   </Card>
 }
 
-function Viewport() {
-  const ref=useRef<HTMLDivElement>(null)
-  useLayoutEffect(()=>{
-    const scene=ref.current!
-    let covered=false
-    const position=()=>{
-      const {x,y,width,height}=scene.getBoundingClientRect()
-      send('viewport',[x,y,width,height].map(Math.round))
-    }
-    const size=new ResizeObserver(position)
-    size.observe(scene)
-    window.addEventListener('resize',position)
-    let release:number|undefined
-    function overlay(){
-      const next=!!document.querySelector('dialog[open],.island .open,[role=listbox]:not(#choices):popover-open')
-      if(next){
-        window.clearTimeout(release)
-        release=undefined
-        if(!covered){covered=true;send('overlay',true)}
-      }else if(covered&&release===undefined){
-        // Keep the WebEngine mask in place until the shrinking shell clears the native view.
-        const animating=document.querySelector('.island .shell')?.getAnimations().some(a=>a instanceof CSSTransition&&a.transitionProperty==='height')
-        release=window.setTimeout(()=>{release=undefined;covered=false;send('overlay',false)},animating?560:0)
-      }
-    }
-    const observer=new MutationObserver(overlay)
-    observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['open','class','aria-expanded']})
-    document.addEventListener('toggle',overlay,true)
-    return ()=>{window.clearTimeout(release);size.disconnect();observer.disconnect();window.removeEventListener('resize',position);document.removeEventListener('toggle',overlay,true)}
-  },[])
-  return <div id="scene" ref={ref}/>
-}
-
 function Station({s,p,answer}:{s:State,p:Prompt|null,answer:(result:string)=>void}) {
   const [logs,setLogs]=useState(false)
+  const [pilot,setPilot]=useState(true)
+  const [tunings,setTunings]=useState(false)
+  const [telemetry,setTelemetry]=useState(false)
+  const [voyage,setVoyage]=useState(false)
+  const [narrow,setNarrow]=useState(innerWidth<1500)
+  useLayoutEffect(()=>{
+    const resize=()=>setNarrow(innerWidth<1500)
+    window.addEventListener('resize',resize)
+    return ()=>window.removeEventListener('resize',resize)
+  },[])
+  const closeVoyage=()=>{if(narrow)setVoyage(false)}
+  const boundary=s.status['航行边界']
   const showLogs=()=>setLogs(true)
   const last=useRef<Prompt|null>(null)
   if(p)last.current=p
   const question=p??last.current
   if(s.error)return <Dialog open title="无法载入模型" description={s.error} closeButton={false} closeOnBackdrop={false}/>
   return <>
-    <div className="top">
-      <div className="line"><ModelPicker s={s}/><Badge>仿真</Badge></div>
-      <div className="bar">
+    <main className={s.auv?'auv':''}>
+      <Viewport/>
+      <div data-float className="vessel tray">
+        <ModelPicker s={s}/><Badge>仿真</Badge>
+      </div>
+      <AgentIsland s={s} logs={showLogs}/>
+      <div data-float className="camera tray">
         <SegmentedControl options={camera} aria-label="相机视角" variant="tray" value={s.camera} onChange={v=>send('camera',v)}/>
         <Separator orientation="vertical"/>
         <Switch id="seabed" label="海底" checked={s.seabed} disabled={!!s.seabedError} onChange={e=>send('seabed',e.currentTarget.checked)}/>
-        <AgentIsland s={s} logs={showLogs}/>
       </div>
-    </div>
-    <main>
-      <ScrollArea className="sidebar" aria-label="操控与遥测">
-        <div className={s.auv?"stack auv":"stack"}><Controls s={s} key={String(s.auv)}/><Status s={s} logs={showLogs}/></div>
-      </ScrollArea>
-      <div className="workspace">
-        <Viewport/>
-        <div className="caption">
-          <span>{s.seabedError||(s.camera==='chase'?'拖动环绕 · 滚轮缩放':'拖动旋转 · 滚轮缩放 · 中键平移')}</span>
-          <span className="legend">橙色箭头为仿真推力</span>
-          <span>{s.triangles} 个三角面　{s.status['渲染帧率']}</span>
-        </div>
-        <div className="bottom"><KpiChart s={s}/><Track s={s}/></div>
+      <div className="port">
+        <FloatingIsland name="tunings" title="航行参数" open={tunings&&!(narrow&&voyage)}
+          change={v=>{closeVoyage();setTunings(v)}} summary={<span>{s.speed}%</span>}>
+          <Settings s={s} key={String(s.auv)}/>
+        </FloatingIsland>
+        <FloatingIsland name="pilot" title="航行控制" open={pilot&&!(narrow&&voyage)}
+          change={v=>{closeVoyage();setPilot(v)}} summary={<span>{s.status['当前动作'].split(' · ')[0]}</span>}>
+          <Controls s={s} key={String(s.auv)}/>
+        </FloatingIsland>
+      </div>
+      <div className="starboard">
+        <FloatingIsland name="telemetry" title={s.review?'回放状态':'实时状态'} open={telemetry&&!(narrow&&voyage)}
+          change={v=>{closeVoyage();setTelemetry(v)}} summary={<>
+            <span>{s.velocity.toFixed(2)} 艇长/s</span>
+            <Badge tone={boundary==='—'?'success':'warning'} dot>{boundary==='—'?'航区内':boundary}</Badge>
+          </>}>
+          <Status s={s} logs={showLogs}/>
+        </FloatingIsland>
+      </div>
+      <div className="keel">
+        <div data-float className="hint">{s.seabedError||(s.camera==='chase'?'拖动环绕 · 滚轮缩放':'拖动旋转 · 滚轮缩放 · 中键平移')}</div>
+        <FloatingIsland name="voyage" title="航迹" open={voyage} change={setVoyage}
+          summary={<span>{clock(s.ms||s.end)}</span>}
+          quick={<Button id="quick-record" size="sm" variant={s.recording?'destructive':'primary'} disabled={s.review}
+            onClick={()=>send('record')}>{s.recording?'结束记录':'开始记录'}</Button>}>
+          <Track s={s}/>
+        </FloatingIsland>
       </div>
     </main>
     <Dialog open={logs} onOpenChange={setLogs} title="指令日志" description="虚拟回环 · 最近 600 条，最新报文在前" closeLabel="关闭">

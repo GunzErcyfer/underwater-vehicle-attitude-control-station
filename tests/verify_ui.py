@@ -62,6 +62,13 @@ def check_frames(sequence, selector, field, prop, tolerance=0.0001):
     }})()"""))
     def values(value):
         return list(map(float, re.findall(r'-?\d+(?:\.\d+)?(?:e[+-]?\d+)?', value)))
+    if selector.startswith('.floating'):
+        # The four docks have different travel distances. Compare in physical CSS pixels
+        # after applying the reference height progression to each measured interval.
+        start, end = values(frames[0])[0], values(frames[-1])[0]
+        assert abs(end - start) > 90 and (end > start) == (sequence == 'expand')
+        lo, hi = float(expected[0]), float(expected[-1])
+        expected = [str(start + (float(h)-lo) * (end-start) / (hi-lo)) for h in expected]
     for i, (ref, got) in enumerate(zip(expected, frames, strict=True)):
         if ref == got:
             continue
@@ -72,9 +79,15 @@ def check_frames(sequence, selector, field, prop, tolerance=0.0001):
 
 try:
     ui.sync()
-    ui.check_layout()
     shot('station')
-    check_frames('kpi-chart-draw', '.kpi .plot', 'clip', 'clipPath')
+    for dock in ('pilot', 'tunings', 'telemetry', 'voyage'):
+        selector = '.floating.' + dock
+        for _ in range(2):
+            expanded = ui.js(f"document.querySelector('{selector}').classList.contains('expanded')")
+            ui.click(selector + (' .fold-back' if expanded else ' .unfold'))
+            check_frames('collapse' if expanded else 'expand', selector, 'h', 'height', 0.05)
+            QTest.qWait(550)
+    ui.check_layout()
     ui.click('#vehicle')
     check_frames('menu', '.picker .menu', 'matrix', 'transform')
     assert timing('.picker .compare .lit', 'animationDuration') == '0.36s'
@@ -108,12 +121,24 @@ try:
     assert timing('.ui-swc__thumb', 'transitionDuration').startswith('0.26s')
     ui.camera(1)
     assert timing('.ui-segc__pill', 'transitionDuration').startswith('0.22s')
+    center=host.surface.rect().center()
+    assert not host.web.mask().contains(center)
+    assert host.web.mask().contains(position('#FWD'))
+    assert not host.web.isAncestorOf(host.surface.childAt(center))
+    old=panel.scene.chase_azimuth
+    view=panel.scene.view
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=center)
+    QTest.mouseMove(view, center+QPoint(40,0), 32)
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=center+QPoint(40,0))
+    assert old != panel.scene.chase_azimuth
     ui.click('#seabed')
     assert not panel.scene.seabed_enabled
     ui.click('#seabed')
     assert panel.scene.seabed_enabled
     ui.field('flow', .12)
-    ui.click('#record')
+    ui.click('.tunings .fold-back')
+    ui.click('#quick-record')
+    QTest.qWait(650)
     host.web.setFocus()
     target = host.web.focusProxy()
     button = Qt.MouseButton.LeftButton
@@ -127,7 +152,9 @@ try:
     wait(lambda: not panel.held_inputs and panel.motion.code == 'STOP')
     QTest.qWait(420)
     shot('chase')
-    ui.click('#record')
+    ui.click('#quick-record')
+    ui.reveal('.area')
+    check_frames('kpi-chart-draw', '.kpi .plot', 'clip', 'clipPath')
     QTest.mousePress(target, button, pos=position('.area',.25))
     wait(lambda: panel.replay_sample is not None)
     QTest.mouseMove(target, position('.area',.62), 25)

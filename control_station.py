@@ -78,9 +78,9 @@ if install_dependencies:
 prepare_dependencies(install_dependencies)
 
 import numpy as np
-from PySide6.QtCore import (QEvent, QEventLoop, QLocale, QObject, QRectF,
+from PySide6.QtCore import (QEvent, QEventLoop, QLocale, QObject,
                             Qt, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import QColor, QPainterPath, QRegion
+from PySide6.QtGui import QColor, QRegion
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QVBoxLayout, QWidget
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -1710,6 +1710,8 @@ class Bridge(QObject):
             host.publish(full=True)
         elif command == 'viewport':
             host.place_view(*value)
+        elif command == 'islands':
+            host.set_islands(value)
         elif command == 'overlay':
             host.cover_scene(value)
         elif command == 'editing':
@@ -1735,6 +1737,7 @@ class MainWindow(QMainWindow):
         self.waiting = None
         self.start_error = ''
         self.view_rect = None
+        self.islands = QRegion()
         self.last_versions = None
         self.surface = QWidget()
         self.setCentralWidget(self.surface)
@@ -1780,28 +1783,36 @@ class MainWindow(QMainWindow):
     def place_view(self, x, y, width, height):
         self.view_rect = (x, y, width, height)
         panel = self.station
-        if not panel or self.covered:
+        if not panel:
             return
         panel.setGeometry(*self.view_rect)
-        shape = QPainterPath()
-        shape.addRoundedRect(QRectF(panel.rect()), 10, 10)
-        panel.setMask(QRegion(shape.toFillPolygon().toPolygon()))
-        self.web.setMask(QRegion(self.surface.rect()).subtracted(panel.mask().translated(panel.pos())))
         panel.show()
-        panel.raise_()
+        panel.lower()
+        self.web.raise_()
+        self.apply_mask()
+
+    def set_islands(self, bounds):
+        # Qt and WebEngine use device-independent coordinates. Let VTK own every gap.
+        region = QRegion()
+        for x, y, width, height in bounds:
+            region = region.united(QRegion(x, y, width, height))
+        if region != self.islands:
+            self.islands = region
+            self.apply_mask()
+
+    def apply_mask(self):
+        if self.covered or self.islands.isEmpty():
+            self.web.clearMask()
+        else:
+            self.web.setMask(self.islands)
 
     def cover_scene(self, covered):
-        # 顶层弹窗打开时，透明网页接管鼠标，三维场景在下层继续渲染。
         if not self.station or not self.view_rect or self.covered == covered:
             return
         self.covered = covered
+        self.apply_mask()
         if covered:
-            self.web.clearMask()
-            self.station.lower()
-            self.web.raise_()
             self.web.setFocus()
-        else:
-            self.place_view(*self.view_rect)
 
     def switch_vehicle(self, auv):
         if self.station.auv == auv:
