@@ -78,6 +78,12 @@ class Controls:
         for group in (['.pad','#home'], ['#flow','#speed'], ['#map','#log'], ['#record','#live','#open','#export','.area']):
             self.reveal(group[0])
             QTest.qWait(70)
+            assert self.js('''(() => {
+              const rects = [...document.querySelectorAll('aside,.floating,.island .shell')]
+                .map(e=>e.getBoundingClientRect())
+              return rects.every((a,i)=>rects.slice(i+1).every(b=>
+                a.right<=b.left || a.left>=b.right || a.bottom<=b.top || a.top>=b.bottom))
+            })()'''), group
             for selector in group:
                 assert self.js(f"""(()=>{{
                   const el=document.querySelector('{selector}'),r=el.getBoundingClientRect()
@@ -89,4 +95,14 @@ class Controls:
             if self.js(f"document.querySelector('.{name}').classList.contains('expanded')") != (name in before.split(',')):
                 self.click('.'+name+(' .unfold' if name in before.split(',') else ' .fold-back'))
         QTest.qWait(650)
-        assert self.host.surface.rect() == self.host.station.geometry()
+        width = self.js("document.querySelector('aside').offsetWidth")
+        assert 0 < width < self.host.width() / 3
+        assert self.host.surface.rect().adjusted(width, 0, 0, 0) == self.host.station.geometry()
+        assert self.js('''(() => {
+          const rail = document.querySelector('aside')
+          const buttons = rail.querySelectorAll('#vehicle,[role=radio],#seabed,footer button')
+          return buttons.length === 6 && [...buttons].every(el=>{
+            const r=el.getBoundingClientRect()
+            return r.left >= 0 && r.right <= rail.offsetWidth && r.top >= 0 && r.bottom <= innerHeight
+          }) && rail.scrollHeight === rail.clientHeight && !rail.querySelector('input[type=number]')
+        })()''')

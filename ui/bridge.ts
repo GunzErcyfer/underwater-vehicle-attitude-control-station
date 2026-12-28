@@ -1,7 +1,7 @@
 export type State = {
   error?: string
   auv: boolean, action: string, status: Record<string,string>
-  camera: string, seabed: boolean, seabedError: string, triangles: string
+  camera: string, seabed: boolean, triangles: string
   speed: number, velocity: number, water: number, flow: number, heading: number
   targetHeading: number, depth: number, minDepth: number, maxDepth: number
   x: number, y: number, yaw: number, walls: string[]

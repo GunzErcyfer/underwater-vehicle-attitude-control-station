@@ -30,7 +30,6 @@ def wait_for(condition, timeout=7.):
 app = QApplication([])
 app.setFont(QFont('Microsoft YaHei UI', 10))
 assert console.STL_PATH == project.resolve() / 'assets' / 'vehicle.stl'
-assert console.SEABED_PATH == project.resolve() / 'assets' / 'seabed.glb'
 host = console.MainWindow()
 window = host.station
 assert window.triangle_count == 286_670
@@ -41,6 +40,8 @@ host.activateWindow()
 ui = Controls(host)
 QTest.qWait(200)
 scene = window.scene
+assert not scene.seabed.GetPickable()
+np.testing.assert_allclose(scene.seabed.GetBounds()[4:], [scene.floor]*2)
 assert scene.seabed_enabled
 assert scene.seabed.GetBounds()[0] <= -10.69 and scene.seabed.GetBounds()[1] >= 10.69
 np.testing.assert_allclose(scene.wall_actors['+Z'].GetBounds(), (-8.70, 8.70, -5.40, 5.40, 2.41, 2.41))
@@ -270,6 +271,11 @@ assert [line for line in window.log if line.startswith('TX  ')] == tx_before
 
 ui.camera(2)
 assert scene.camera_mode == 'fixed' and scene.view.camera.parallel_projection
+assert not scene.bubble_actor.GetVisibility()
+ui.click('#seabed')
+assert scene.grid_actor.GetVisibility() and not scene.seabed.GetVisibility()
+ui.click('#seabed')
+assert scene.seabed.GetVisibility() and not scene.bubble_actor.GetVisibility()
 QTest.qWait(250)
 host.resize(920, 690)
 QTest.qWait(180)
@@ -395,6 +401,7 @@ with TemporaryDirectory() as directory:
 
 ui.click('#home')
 ui.camera(0)
+assert scene.bubble_actor.GetVisibility()
 assert scene.camera_mode == 'follow' and scene.view.camera.parallel_projection
 QTest.keyPress(view, Qt.Key.Key_F)
 wait_for(lambda: scene.visible_walls == ('-Z',))

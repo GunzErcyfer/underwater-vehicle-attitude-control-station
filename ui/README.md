@@ -1,6 +1,6 @@
 # 小海龙界面
 
-[桌面实录](../docs/affectui-preview.mp4) · [六桨艇](../docs/affectui-station.png) · [回转体 AUV](../docs/affectui-auv.png) · [曲线回放](../docs/affectui-scrub.png)
+[桌面实录](https://raw.githubusercontent.com/GunzErcyfer/underwater-vehicle-attitude-control-station/v0.8/docs/clear-water-preview.mp4) · [六桨艇](../docs/clear-water-station.png) · [回转体 AUV](../docs/clear-water-auv.png) · [曲线回放](../docs/clear-water-scrub.png)
 
 ## 组件与效果
 
@@ -10,7 +10,7 @@
 
 | 参考 | 上位机用途 | 动效参数与调整 |
 |---|---|---|
-| [Model Picker](https://www.affectui.com/components/model-picker) | 选择航行器 | 面板展开 320 ms、收起 220 ms。刻度每隔 45 ms 启动一次 360 ms 的回弹。跟随视角设置展开 420 ms，海底开关与顶栏同步。 |
+| [Model Picker](https://www.affectui.com/components/model-picker) | 选择航行器 | 面板展开 320 ms、收起 220 ms。刻度每隔 45 ms 启动一次 360 ms 的回弹。跟随视角设置展开 420 ms，水下环境开关与侧栏同步。 |
 | [Agent Island](https://www.affectui.com/components/agent-island) | 当前动作、航速、水流、停止和日志 | 按标签和计时器量取宽度，560 ms 弹性缩放，内容延迟 60 ms 后用 420 ms 显现。环形读数跟随指令速度或回放进度。 |
 | [KPI Chart](https://www.affectui.com/components/kpi-chart) | 实时航速、水流和航迹定位 | 曲线绘制 1.1 秒，浮层横移 90 ms、淡入 140 ms、缩放 180 ms。横轴为时间，拖动或按方向键定位。长航迹最多绘制 320 个采样点，回放使用全部样本。 |
 
@@ -23,18 +23,18 @@ Pro 部分根据公开演示独立实现。菜单保留两种真实艇型，状�
 | 区域 | 组件 |
 |---|---|
 | 手动控制、快捷键、提示 | Button、Kbd、Tooltip |
-| 悬停、巡航、海底、数值输入 | Switch、NumberInput |
+| 悬停、巡航、水下环境、数值输入 | Switch、NumberInput |
 | 视角与航迹事件 | SegmentedControl、Select |
 | 控制区、状态区与航迹区 | Card、Separator、Badge、ScrollArea |
 | 指令日志、保存提示、错误消息 | CodeBlock、Dialog |
 
 应用专有内容包括航行数据表、俯视小地图与渲染视口。小地图按仿真边界绘制 SVG，放在 CardFooter 内。窗口边框及 CSV 文件选择器沿用操作系统界面。速度和水流原来的滑条改为 NumberInput。数值可键入、长按加减，或用方向键和 Page Up / Page Down 调整。
 
-## 全窗口布局
+## 固定侧栏与三维视口
 
 [islands.tsx](islands.tsx) 把航行控制、航行参数、航迹和状态四个面板放在视口边缘。外壳沿用 Agent Island 的变宽、弹性高度、圆角和内容显隐参数。内层按操作使用 [Card](https://www.affectui.com/components/card)、[Number Input](https://www.affectui.com/components/number-input)、[Segmented Control](https://www.affectui.com/components/segmented-control) 和 KPI Chart。紧凑窗口的横向回放区为本应用的布局组合。
 
-空白处由 Qt 直接向三维场景分发鼠标事件。页面随面板尺寸变化同步命中区域，弹窗和菜单打开时临时接管窗口。窗口最小尺寸为 920 × 690。
+左栏独立占用 236 px，窗口宽度不超过 1180 px 时缩至 222 px。Qt 按页面上三维视口的实际起点和宽高定位渲染窗口，视口空白处的鼠标事件直接交给三维场景。页面随面板尺寸变化同步命中区域，弹窗和菜单打开时临时接管窗口。窗口最小尺寸为 920 × 690。
 
 ## v0.7 逐帧对照
 

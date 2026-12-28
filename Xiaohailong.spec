@@ -9,7 +9,7 @@ resources = [
                  'station.css', 'station.js', 'station.js.LEGAL.txt')
 ]
 resources.append((str(root / 'ui/affectui/LICENSE'), 'ui/affectui'))
-resources += [(str(root / 'assets' / name), 'assets') for name in ('vehicle.stl', 'auv.glb', 'seabed.glb')]
+resources += [(str(root / 'assets' / name), 'assets') for name in ('vehicle.stl', 'auv.glb')]
 for package in ('pyvista', 'pyvistaqt', 'vtk', 'PySide6', 'numpy', 'matplotlib', 'QtPy'):
     resources += copy_metadata(package)
 resources += collect_data_files('pyvista')

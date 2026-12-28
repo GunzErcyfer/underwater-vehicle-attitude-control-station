@@ -3,6 +3,9 @@ import {Button} from './affectui/button-clean'
 import {send} from './bridge'
 
 const paths={
+  waves:'M2 6q2.5-3 5 0t5 0 5 0 5 0M2 12q2.5-3 5 0t5 0 5 0 5 0M2 18q2.5-3 5 0t5 0 5 0 5 0',
+  log:'M4 4h16v16H4zM8 9l3 3-3 3m5 0h3',
+  arrow:'M3 12h17m-6-6 6 6-6 6',
   pilot:'M12 2 21 21 12 17 3 21Z',
   tunings:'M4 7h8m4 0h4M4 17h3m4 0h9M16 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M11 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
   telemetry:'M2 12h5l3-8 4 16 3-8h5',
@@ -64,7 +67,7 @@ export function FloatingIsland({name,title,summary,children,quick,open,change}:P
   </section>
 }
 
-export function Viewport(){
+export function Viewport({onResize}:{onResize:(layout:{narrow:boolean,compact:boolean})=>void}){
   useLayoutEffect(()=>{
     const scene=document.querySelector('#scene')!
     const floating=[...document.querySelectorAll<HTMLElement>('[data-float],.island .shell')]
@@ -74,6 +77,7 @@ export function Viewport(){
       const areas=[...floating,...document.querySelectorAll<HTMLElement>('.ui-tipc')]
         .filter(el=>getComputedStyle(el).visibility!=='hidden').map(el=>{
         const r=el.getBoundingClientRect()
+        if(el.tagName==='ASIDE')return [0,0,r.width,r.height].map(Math.round)
         return [Math.floor(r.left)-12,Math.floor(r.top)-12,Math.ceil(r.width)+25,Math.ceil(r.height)+25]
       })
       const key=JSON.stringify(areas)
@@ -81,8 +85,9 @@ export function Viewport(){
     }
     function schedule(){if(!frame)frame=requestAnimationFrame(bounds)}
     function position(){
-      const {width,height}=scene.getBoundingClientRect()
-      send('viewport',[0,0,Math.round(width),Math.round(height)])
+      const {x,y,width,height}=scene.getBoundingClientRect()
+      onResize({narrow:width<1500,compact:height<=775})
+      send('viewport',[x,y,width,height].map(Math.round))
       bounds()
     }
     function overlay(){
@@ -112,6 +117,6 @@ export function Viewport(){
       document.removeEventListener('toggle',overlay,true)
       window.removeEventListener('resize',position)
     }
-  },[])
+  },[onResize])
   return <div id="scene"/>
 }

@@ -1,4 +1,4 @@
-import {useLayoutEffect, useRef, useState, type PointerEvent} from 'react'
+import {useRef, useState, type PointerEvent} from 'react'
 import {createRoot} from 'react-dom/client'
 import {Badge} from './affectui/badge-clean'
 import {Button} from './affectui/button-clean'
@@ -17,20 +17,47 @@ import {FloatingIsland, SymbolIcon, Viewport} from './islands'
 import {AgentIsland, ModelPicker, KpiChart} from './pro'
 import {clock, connect, send, type State, type Prompt} from './bridge'
 
-const camera=[{label:'位置跟随',value:'follow'},{label:'第三人称',value:'chase'},{label:'固定全景',value:'fixed'}]
+const camera=[{label:'跟随',value:'follow'},{label:'第三人称',value:'chase'},{label:'全景',value:'fixed'}]
 const drives=[
   ['TURN_L','左转','A'],['FWD','前进','W'],['TURN_R','右转','D'],
   ['UP','上浮','R','空格'],['BWD','后退','S'],['DOWN','下潜','F','Shift']
 ]
 
-function Controls({s}:{s:State}) {
-  const [compact,resize]=useState(innerHeight<=775)
-  useLayoutEffect(()=>{
-    const query=matchMedia('(max-height:775px)')
-    const update=()=>resize(query.matches)
-    query.addEventListener('change',update)
-    return ()=>query.removeEventListener('change',update)
-  },[])
+function Sidebar({s,logs}:{s:State,logs:()=>void}) {
+  const keys=[
+    [s.auv?'前进 / 停桨':'前进 / 后退','W','S'],['左转 / 右转','A','D'],
+    ['上浮 / 下潜','R','F'],['停止','esc'],['回起点','home']
+  ]
+  return <aside data-float aria-label="全局设置与操作说明">
+    <header><SymbolIcon name="waves"/><h1>小海龙</h1><Badge>仿真</Badge></header>
+    <section>
+      <h2>航行器</h2>
+      <ModelPicker s={s}/>
+    </section>
+    <section>
+      <h2>相机视角</h2>
+      <SegmentedControl options={camera} fullWidth size="sm" aria-label="相机视角" variant="tray" value={s.camera} onChange={v=>send('camera',v)}/>
+      <p>{s.camera==='chase'?'拖动环绕艇身，滚轮缩放。':'拖动旋转，滚轮缩放，中键平移。'}</p>
+      <Switch id="seabed" label="水下环境" placement="end" checked={s.seabed} onChange={e=>send('seabed',e.currentTarget.checked)}/>
+    </section>
+    <Separator/>
+    <section>
+      <h2>操作快捷键</h2>
+      <dl>{keys.map(([title,...codes])=><div key={title}>
+        <dt>{title}</dt><dd>{codes.map(code=><Kbd key={code} size="md" keys={code}/>)}</dd>
+      </div>)}</dl>
+    </section>
+    <section className="legend">
+      <h2>画面说明</h2>
+      <div><SymbolIcon name="arrow"/>橙色箭头表示推力</div>
+      <div><SymbolIcon name="arrow"/>白色箭头表示水流</div>
+    </section>
+    <footer><Button variant="secondary" onClick={logs}><SymbolIcon name="log"/>指令日志</Button></footer>
+  </aside>
+}
+
+function Controls({s,compact}:{s:State,compact:boolean}) {
+  const active=s.action.split('+')
   const auto=['CRUISE','HOVER'].includes(s.action)
   function drive(code:string,id:string) {
     if(s.auv&&code==='BWD') send('stop')
@@ -50,7 +77,7 @@ function Controls({s}:{s:State}) {
           const immediate=s.auv&&code==='BWD'
           const title=immediate?'停桨':caption
           return <Tooltip key={code} content={immediate?'停桨滑行':'按住'+title+'，松开停止'} shortcut={alt?key+' / '+alt:key}>
-            <Button size={compact?'sm':'lg'} id={code} variant={s.action.split('+').includes(code)?'primary':'secondary'} disabled={s.review}
+            <Button size={compact?'sm':'lg'} id={code} variant={active.includes(code)?'primary':'secondary'} disabled={s.review}
               onPointerDown={e=>down(code,e)} onLostPointerCapture={e=>send('release','ptr'+e.pointerId)}
               onKeyDown={e=>{if(e.key==='Enter'&&!e.repeat)drive(code,'enter')}}
               onKeyUp={e=>{if(e.key==='Enter')send('release','enter')}} onBlur={()=>send('release','enter')}>
@@ -70,7 +97,7 @@ function Controls({s}:{s:State}) {
 
 function Settings({s}:{s:State}){
   function field(id:'flow'|'heading'|'depth'|'targetHeading'|'speed',label:string,unit:string,min:number,max:number,step=1) {
-    return <div className={'field '+id}><label htmlFor={id}>{label}</label>
+    return <div className="field"><label htmlFor={id}>{label}</label>
       <NumberInput size="sm" id={id} aria-label={label} locale="zh-CN" min={min} max={max} unit={unit} step={step}
       formatOptions={{minimumFractionDigits:step<1?2:0}} disabled={s.review||(id==='speed'&&s.action==='HOVER')}
       value={s[id]} onValueChange={v=>{if(v!==null)send(id,v)}}/></div>
@@ -79,14 +106,12 @@ function Settings({s}:{s:State}){
     <CardHeader title="航行参数" icon={<SymbolIcon name="tunings"/>}/>
     <CardContent className="settings">
       {field('speed',s.auv?'主桨油门':'指令速度','%',10,100)}
-      {s.auv&&<div className="pair">
+      {s.auv&&<>
         {field('targetHeading','目标航向','°',0,359)}
         {field('depth','目标深度','m',s.minDepth,s.maxDepth,.05)}
-      </div>}
-      <div className="pair">
-        {field('flow','水流速度 · 艇长/s','',0,.5,.01)}
-        {field('heading','流向','°',0,359)}
-      </div>
+      </>}
+      {field('flow','水流速度 · 艇长/s','',0,.5,.01)}
+      {field('heading','流向','°',0,359)}
     </CardContent>
   </Card>
 }
@@ -105,12 +130,14 @@ function MapView({s}:{s:State}) {
   </svg>
 }
 
-function Status({s,logs}:{s:State,logs:()=>void}) {
+function Boundary({s}:{s:State}) {
   const boundary=s.status['航行边界']
-  return <Card>
+  return <Badge tone={boundary==='—'?'success':'warning'} dot>{boundary==='—'?'航区内':boundary}</Badge>
+}
 
-    <CardHeader icon={<SymbolIcon name="telemetry"/>} title={s.review?'回放状态':'实时状态'} action={<Badge tone={boundary==='—'?'success':'warning'} dot>
-      {boundary==='—'?'航区内':boundary}</Badge>}/>
+function Status({s,logs}:{s:State,logs:()=>void}) {
+  return <Card>
+    <CardHeader icon={<SymbolIcon name="telemetry"/>} title={s.review?'回放状态':'实时状态'} action={<Boundary s={s}/>}/>
     <CardContent>
       <ScrollArea className="readings" aria-label="状态读数"><dl>{Object.entries(s.status).filter(([k])=>!['航行边界','渲染帧率'].includes(k)).map(([k,v])=>
         <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></ScrollArea>
@@ -131,6 +158,11 @@ function Status({s,logs}:{s:State,logs:()=>void}) {
   </Card>
 }
 
+function RecordButton({s,quick=false}:{s:State,quick?:boolean}) {
+  return <Button id={quick?'quick-record':'record'} size={quick?'sm':'md'} variant={s.recording?'destructive':'primary'}
+    disabled={s.review} onClick={()=>send('record')}>{s.recording?'结束记录':'开始记录'}</Button>
+}
+
 function Track({s}:{s:State}) {
   return <Card className="track">
     <CardHeader icon={<SymbolIcon name="voyage"/>} title="航迹" action={<Badge live={s.recording||s.playing} tone={s.recording?'danger':s.review?'info':'neutral'}>
@@ -145,7 +177,7 @@ function Track({s}:{s:State}) {
         </div>
       </div>
       <div className="playback">
-        <Button id="record" variant={s.recording?'destructive':'primary'} disabled={s.review} onClick={()=>send('record')}>{s.recording?'结束记录':'开始记录'}</Button>
+        <RecordButton s={s}/>
         <Button id="play" variant="secondary" disabled={s.samples<2||s.recording} onClick={()=>send('play')}>{s.playing?'暂停':'回放'}</Button>
         <Button id="live" variant="secondary" disabled={!s.review} onClick={()=>send('live')}>返回实时</Button>
       </div>
@@ -159,60 +191,45 @@ function Track({s}:{s:State}) {
 
 function Station({s,p,answer}:{s:State,p:Prompt|null,answer:(result:string)=>void}) {
   const [logs,setLogs]=useState(false)
-  const [pilot,setPilot]=useState(true)
-  const [tunings,setTunings]=useState(false)
-  const [telemetry,setTelemetry]=useState(false)
+  const [panels,setPanels]=useState({pilot:true,tunings:false,telemetry:false})
   const [voyage,setVoyage]=useState(false)
-  const [narrow,setNarrow]=useState(innerWidth<1500)
-  useLayoutEffect(()=>{
-    const resize=()=>setNarrow(innerWidth<1500)
-    window.addEventListener('resize',resize)
-    return ()=>window.removeEventListener('resize',resize)
-  },[])
-  const closeVoyage=()=>{if(narrow)setVoyage(false)}
-  const boundary=s.status['航行边界']
+  const [{narrow,compact},setLayout]=useState({narrow:true,compact:innerHeight<=775})
+  function side(name:keyof typeof panels) {
+    return {name,open:panels[name]&&!(narrow&&voyage),change:(open:boolean)=>{
+      if(narrow)setVoyage(false)
+      setPanels(previous=>({...previous,[name]:open}))
+    }}
+  }
   const showLogs=()=>setLogs(true)
   const last=useRef<Prompt|null>(null)
   if(p)last.current=p
   const question=p??last.current
   if(s.error)return <Dialog open title="无法载入模型" description={s.error} closeButton={false} closeOnBackdrop={false}/>
   return <>
-    <main className={s.auv?'auv':''}>
-      <Viewport/>
-      <div data-float className="vessel tray">
-        <ModelPicker s={s}/><Badge>仿真</Badge>
-      </div>
+    <Sidebar s={s} logs={showLogs}/>
+    <main>
+      <Viewport onResize={setLayout}/>
       <AgentIsland s={s} logs={showLogs}/>
-      <div data-float className="camera tray">
-        <SegmentedControl options={camera} aria-label="相机视角" variant="tray" value={s.camera} onChange={v=>send('camera',v)}/>
-        <Separator orientation="vertical"/>
-        <Switch id="seabed" label="海底" checked={s.seabed} disabled={!!s.seabedError} onChange={e=>send('seabed',e.currentTarget.checked)}/>
-      </div>
       <div className="port">
-        <FloatingIsland name="tunings" title="航行参数" open={tunings&&!(narrow&&voyage)}
-          change={v=>{closeVoyage();setTunings(v)}} summary={<span>{s.speed}%</span>}>
+        <FloatingIsland {...side('tunings')} title="航行参数" summary={<span>{s.speed}%</span>}>
           <Settings s={s} key={String(s.auv)}/>
         </FloatingIsland>
-        <FloatingIsland name="pilot" title="航行控制" open={pilot&&!(narrow&&voyage)}
-          change={v=>{closeVoyage();setPilot(v)}} summary={<span>{s.status['当前动作'].split(' · ')[0]}</span>}>
-          <Controls s={s} key={String(s.auv)}/>
+        <FloatingIsland {...side('pilot')} title="航行控制" summary={<span>{s.status['当前动作'].split(' · ')[0]}</span>}>
+          <Controls s={s} compact={compact} key={String(s.auv)}/>
         </FloatingIsland>
       </div>
       <div className="starboard">
-        <FloatingIsland name="telemetry" title={s.review?'回放状态':'实时状态'} open={telemetry&&!(narrow&&voyage)}
-          change={v=>{closeVoyage();setTelemetry(v)}} summary={<>
+        <FloatingIsland {...side('telemetry')} title={s.review?'回放状态':'实时状态'} summary={<>
             <span>{s.velocity.toFixed(2)} 艇长/s</span>
-            <Badge tone={boundary==='—'?'success':'warning'} dot>{boundary==='—'?'航区内':boundary}</Badge>
+            <Boundary s={s}/>
           </>}>
           <Status s={s} logs={showLogs}/>
         </FloatingIsland>
       </div>
       <div className="keel">
-        <div data-float className="hint">{s.seabedError||(s.camera==='chase'?'拖动环绕 · 滚轮缩放':'拖动旋转 · 滚轮缩放 · 中键平移')}</div>
         <FloatingIsland name="voyage" title="航迹" open={voyage} change={setVoyage}
           summary={<span>{clock(s.ms||s.end)}</span>}
-          quick={<Button id="quick-record" size="sm" variant={s.recording?'destructive':'primary'} disabled={s.review}
-            onClick={()=>send('record')}>{s.recording?'结束记录':'开始记录'}</Button>}>
+          quick={<RecordButton s={s} quick/>}>
           <Track s={s}/>
         </FloatingIsland>
       </div>

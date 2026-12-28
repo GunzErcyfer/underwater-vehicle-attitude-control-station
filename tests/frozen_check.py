@@ -31,8 +31,16 @@ def start(window, directory):
                 QTimer.singleShot(120, check)
                 return
             name = 'auv' if panel.auv else 'six'
-            if not panel.scene.seabed_enabled or panel.scene.view.grabFramebuffer().isNull():
+            if panel.x() <= 0 or panel.x() + panel.width() != window.surface.width():
+                return finish('Sidebar and viewport geometry mismatch')
+            frame = panel.scene.view.grabFramebuffer()
+            if not panel.scene.seabed_enabled or frame.isNull():
                 return finish('3D viewport did not load')
+            # Sample open water away from the hull. A failed shader can leave a flat render.
+            x = frame.width() // 5
+            if abs(frame.pixelColor(x, frame.height() // 10).blue()
+                   - frame.pixelColor(x, frame.height() // 2).blue()) < 20:
+                return finish('Missing water gradient')
             if panel.motion.code not in ('CRUISE', 'HOVER'):
                 window.web.page().runJavaScript("document.querySelector('#auto')?.click()")
                 QTimer.singleShot(500, check)

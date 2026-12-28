@@ -1,5 +1,12 @@
 # 版本记录
 
+## [v0.8](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.8)
+
+- 左栏固定显示艇型、视角、水下环境、快捷键、箭头说明和日志入口。航行参数、控制、航迹和实时状态继续使用悬浮岛。
+- 水下视口使用实时沙纹、光束和艇底阴影。全景显示航区轮廓，关闭水下环境仍可查看网格。
+- 三维视口根据侧栏位置重新居中，紧凑窗口的航迹入口靠右上排列。
+- 合并重复的窗口尺寸监听、面板开合和录制逻辑，移除旧场景模型及过期预览。[观看新版桌面实录](https://raw.githubusercontent.com/GunzErcyfer/underwater-vehicle-attitude-control-station/v0.8/docs/clear-water-preview.mp4)。
+
 ## [v0.7](https://github.com/GunzErcyfer/underwater-vehicle-attitude-control-station/releases/tag/v0.7)
 
 - 三维视口铺满窗口，控制、参数、航迹和状态可各自收起。鼠标在悬浮控件之间可直接拖动场景。

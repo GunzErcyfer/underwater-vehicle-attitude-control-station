@@ -1,18 +1,32 @@
 @font-face{font-family:Inter;src:url(inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
 body{margin:0;background:transparent;color:var(--ink);font:13px/20px Inter,system-ui,"Microsoft YaHei",sans-serif;overflow:hidden}
-main{--edge:20px;--dock:340px;position:fixed;inset:0}
+:root{--rail:236px}
+aside{position:fixed;inset:0 auto 0 0;width:var(--rail);box-sizing:border-box;z-index:5;
+ display:flex;flex-direction:column;gap:28px;background:#fff;padding:24px 20px 20px}
+aside header,aside dl div,aside dd,.legend div{display:flex;align-items:center;gap:8px}
+aside header svg{width:24px;height:24px;color:var(--blue);stroke-width:2.2}
+aside h1{font-size:17px;line-height:24px;font-weight:600;margin:0}
+aside h2{margin:0 0 10px;font-size:12px;line-height:18px;color:var(--secondary);font-weight:500}
+aside #vehicle{width:100%;height:34px;box-shadow:var(--surface-shadow)}
+aside #vehicle svg{margin-left:auto}
+aside p{margin:10px 0 20px;color:var(--secondary);font-size:12px;line-height:18px}
+aside .ui-swc{display:block}
+aside dl{margin:0;display:grid;gap:12px}
+aside dl div{justify-content:space-between}
+aside dd{margin:0;gap:4px}
+.legend div{color:var(--secondary);line-height:26px}
+.legend svg{color:#ec932a;stroke-width:2.5}
+.legend div+div svg{color:#fff;background:#719cb3;border-radius:5px}
+aside footer{display:grid;margin-top:auto}
+main{--edge:20px;--dock:340px;position:fixed;inset:0 0 0 var(--rail);container-type:inline-size}
 #scene{position:absolute;inset:0;pointer-events:none}
-.tray,.floating{background:white;border-radius:18px;box-shadow:var(--surface-shadow)}
-.tray,.line,.stats-line,.face,.unfold{display:flex;align-items:center}
-.tray{position:absolute;top:var(--edge);padding:0 12px 0 4px;gap:10px;height:36px}
-.vessel{left:var(--edge);z-index:4}
-.camera{right:var(--edge);z-index:1}
+.floating{background:white;border-radius:18px;box-shadow:var(--surface-shadow)}
+.line,.stats-line,.face,.unfold{display:flex;align-items:center}
 main>.island{position:absolute;top:calc(var(--edge) + 18px);left:50%;width:360px;transform:translateX(-50%);z-index:3}
 .port,.starboard,.keel{position:absolute;bottom:var(--edge);display:flex;flex-direction:column;gap:12px;pointer-events:none}
 .port{left:var(--edge);align-items:flex-start}
 .starboard{right:var(--edge);align-items:flex-end}
 .keel{left:50%;transform:translateX(-50%);align-items:center;max-height:calc(100vh - 90px)}
-.hint{color:white;white-space:nowrap;font-size:12px;text-shadow:0 1px 4px #000,0 0 12px #000a}
 .floating{pointer-events:auto;position:relative;overflow:hidden;flex:none;
  transition:width .56s var(--island-spring),height .56s var(--island-spring),border-radius .56s var(--island-ease),box-shadow .4s}
 .floating.expanded{border-radius:26px}
@@ -40,9 +54,8 @@ main>.island{position:absolute;top:calc(var(--edge) + 18px);left:50%;width:360px
 .pad{grid-template-columns:repeat(3,minmax(0,1fr))}
 .pair{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .actions{margin-top:10px}
-.field{gap:5px}
+.field{grid-template-columns:1fr 55%;align-items:center;gap:5px}
 .field>label{font-size:13px;font-weight:500;color:#171717}
-.speed{grid-template-columns:1fr 54%;align-items:center}
 .settings{gap:12px}
 .readings{max-height:255px}
 .telemetry dl{margin:0;display:grid;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
@@ -53,7 +66,7 @@ main>.island{position:absolute;top:calc(var(--edge) + 18px);left:50%;width:360px
 .maptext{display:grid;gap:8px;justify-items:end}
 #map{display:block;width:100%}
 .stats-line{font-size:12px}
-.voyage .inside{width:min(752px,calc(100vw - 540px))}
+.voyage .inside{width:min(752px,calc(100cqw - 540px))}
 .track.ui-crdc{display:grid;grid-template-columns:minmax(0,1fr) 270px;grid-template-rows:auto 1fr auto;column-gap:20px}
 .track .ui-crdc__head,.track .transport,.track .ui-crdc__foot{grid-column:2}
 .track>.ui-sepc{display:none}
@@ -66,32 +79,44 @@ main>.island{position:absolute;top:calc(var(--edge) + 18px);left:50%;width:360px
 .voyage .kpi .panel{--pad:1px;box-shadow:none}
 .voyage .inside[inert] .plot{animation:none}
 .voyage .kpi header{padding-top:0}
-.keel:has(.expanded) .hint{visibility:hidden}
 #quick-record{border-radius:14px}
-.tunings .settings .pair{display:contents}
-.tunings .field{grid-template-columns:1fr 55%;align-items:center}
-@media(max-width:1499px){
+@container(max-width:1499px){
  main:has(.voyage.expanded) .starboard .face .ui-bdgc{display:none}
 }
-@media(max-width:1250px){
- .voyage .inside{width:calc(100vw - 448px)}
+@container(max-width:1250px){
+ main:has(.voyage.expanded) .pilot .unfold span{max-width:64px}
+ .voyage .inside{width:calc(100cqw - 448px)}
  .track.ui-crdc{grid-template-columns:minmax(0,1fr) 250px;column-gap:12px}
  .voyage .kpi{height:196px;padding-right:10px}
  .starboard .face .ui-bdgc{display:none}
 }
-@media(max-width:1020px){
- .voyage .inside{width:calc(100vw - 352px)}
+@container(max-width:1020px){
+ .voyage .inside{width:calc(100cqw - 352px)}
  main:has(.voyage.expanded) :is(.port,.starboard) .unfold span{display:none}
 }
-@media(max-width:1169px){
- main{--edge:14px;--dock:302px}
- main>.island{left:calc(50% - 64px);width:282px}
+@container(max-width:1169px){
+ main>*{--edge:14px;--dock:302px}
+ main>.island{width:282px}
  main>.island .wrap{justify-content:center}
  .tunings .inside{width:316px}
  .telemetry dl{gap:4px}
- .starboard .face .ui-bdgc{display:none}
+}
+@container(max-width:910px){
+ main>.island{left:var(--edge);transform:none}
+ main>.island .wrap{justify-content:flex-start}
+ .keel{left:auto;right:var(--edge);transform:none}
+ .keel:not(:has(.expanded)){bottom:auto;top:var(--edge)}
+ .voyage .inside{width:calc(100cqw - 180px)}
+ main:has(.voyage.expanded) .starboard{right:auto;left:var(--edge);bottom:calc(var(--edge) + 96px)}
+}
+@media(max-width:1180px){
+ :root{--rail:222px}
+ aside{padding-inline:15px}
 }
 @media(max-height:775px){
+ aside{gap:20px;padding-block:18px}
+ aside dl{gap:9px}
+ aside p{margin:8px 0 14px}
  main{--edge:12px}
  .actions{margin-top:6px}
  .settings{gap:8px}

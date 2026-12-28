@@ -61,8 +61,8 @@ function PickerSettings({s}:{s:State}) {
         <button aria-pressed={s.camera==='chase'} onClick={()=>send('camera','chase')}>第三人称</button>
       </div></div></div>
     </div>
-    <button className="toggle" role="switch" aria-checked={s.seabed} disabled={!!s.seabedError} onClick={()=>send('seabed',!s.seabed)}>
-      {glyph('M2 7q2-3 5 0t5 0 5 0 5 0M2 12q2-3 5 0t5 0 5 0 5 0M2 17q2-3 5 0t5 0 5 0 5 0')}海底场景<span className="mini"/>
+    <button className="toggle" role="switch" aria-checked={s.seabed} onClick={()=>send('seabed',!s.seabed)}>
+      {glyph('M2 7q2-3 5 0t5 0 5 0 5 0M2 12q2-3 5 0t5 0 5 0 5 0M2 17q2-3 5 0t5 0 5 0 5 0')}水下环境<span className="mini"/>
     </button>
   </div>
 }
